@@ -295,6 +295,11 @@ enum {
 	NVME_MPATH_CNT_ACTIVE		= (1 << 3),
 };
 
+enum nvme_no_path_action {
+	NVME_NO_PATH_REQUEUE,
+	NVME_NO_PATH_FAIL,
+};
+
 static inline struct nvme_request *nvme_req(struct request *req)
 {
 	return blk_mq_rq_to_pdu(req);

@@ -598,6 +598,7 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		submit_bio_noacct(bio);
 	} else if (nvme_available_path(head)) {
 		dev_warn_ratelimited(dev, "no usable path - requeuing I/O\n");
+		trace_nvme_no_path(bio, NVME_NO_PATH_REQUEUE);
 
 		spin_lock_irq(&head->requeue_lock);
 		bio_list_add(&head->requeue_list, bio);
@@ -605,6 +606,7 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		atomic_long_inc(&head->io_requeue_no_usable_path_count);
 	} else {
 		dev_warn_ratelimited(dev, "no available path - failing I/O\n");
+		trace_nvme_no_path(bio, NVME_NO_PATH_FAIL);
 
 		bio_io_error(bio);
 		atomic_long_inc(&head->io_fail_no_available_path_count);
