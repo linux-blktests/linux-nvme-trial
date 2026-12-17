@@ -935,10 +935,16 @@ static void nvme_set_ns_ana_state(struct nvme_ana_group_desc *desc,
 		struct nvme_ns *ns)
 		__must_hold(&ns->ctrl->ana_lock)
 {
+	enum nvme_ana_state old_state = ns->ana_state;
+	enum nvme_ana_state new_state = desc->state;
+	u32 grpid = le32_to_cpu(desc->grpid);
+
 	lockdep_assert_held(&ns->ctrl->ana_lock);
 
-	ns->ana_grpid = le32_to_cpu(desc->grpid);
-	ns->ana_state = desc->state;
+	ns->ana_grpid = grpid;
+	ns->ana_state = new_state;
+	if (old_state && old_state != new_state)
+		trace_nvme_ana_state(ns, grpid, old_state, new_state);
 	clear_bit(NVME_NS_ANA_PENDING, &ns->flags);
 }
 

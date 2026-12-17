@@ -226,6 +226,51 @@ TRACE_EVENT(nvme_failover,
 		__entry->retries, __entry->flags, __entry->status)
 );
 
+TRACE_DEFINE_ENUM(NVME_ANA_OPTIMIZED);
+TRACE_DEFINE_ENUM(NVME_ANA_NONOPTIMIZED);
+TRACE_DEFINE_ENUM(NVME_ANA_INACCESSIBLE);
+TRACE_DEFINE_ENUM(NVME_ANA_PERSISTENT_LOSS);
+TRACE_DEFINE_ENUM(NVME_ANA_CHANGE);
+
+#define ana_state_name(state) { state, #state }
+#define show_ana_state(state)						\
+	__print_symbolic(state,						\
+			 ana_state_name(NVME_ANA_OPTIMIZED),		\
+			 ana_state_name(NVME_ANA_NONOPTIMIZED),		\
+			 ana_state_name(NVME_ANA_INACCESSIBLE),		\
+			 ana_state_name(NVME_ANA_PERSISTENT_LOSS),	\
+			 ana_state_name(NVME_ANA_CHANGE))
+
+TRACE_EVENT(nvme_ana_state,
+	TP_PROTO(struct nvme_ns *ns, u32 grpid,
+		 enum nvme_ana_state old_state, enum nvme_ana_state new_state),
+	TP_ARGS(ns, grpid, old_state, new_state),
+	TP_STRUCT__entry(
+		__array(char, disk, DISK_NAME_LEN)
+		__field(int, ctrl_id)
+		__field(u32, nsid)
+		__field(u32, grpid)
+		__field(enum nvme_ana_state, old_state)
+		__field(enum nvme_ana_state, new_state)
+	),
+	TP_fast_assign(
+		__entry->ctrl_id = ns->ctrl->instance;
+		__entry->nsid = ns->head->ns_id;
+		__entry->grpid = grpid;
+		__entry->old_state = old_state;
+		__entry->new_state = new_state;
+		__assign_disk_name(__entry->disk, ns->disk);
+	),
+	TP_printk("nvme%d: %snsid=%u, grpid=%u, %s -> %s",
+		__entry->ctrl_id, __print_disk_name(__entry->disk),
+		__entry->nsid, __entry->grpid,
+		show_ana_state(__entry->old_state),
+		show_ana_state(__entry->new_state))
+);
+
+#undef ana_state_name
+#undef show_ana_state
+
 #endif /* CONFIG_NVME_MULTIPATH */
 
 TRACE_EVENT(nvme_sq,
