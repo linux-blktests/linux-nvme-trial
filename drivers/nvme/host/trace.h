@@ -271,6 +271,32 @@ TRACE_EVENT(nvme_ana_state,
 #undef ana_state_name
 #undef show_ana_state
 
+TRACE_DEFINE_ENUM(NVME_NO_PATH_REQUEUE);
+TRACE_DEFINE_ENUM(NVME_NO_PATH_FAIL);
+
+TRACE_EVENT(nvme_no_path,
+	TP_PROTO(struct bio *bio, enum nvme_no_path_action action),
+	TP_ARGS(bio, action),
+	TP_STRUCT__entry(
+		__array(char, disk, DISK_NAME_LEN)
+		__field(sector_t, sector)
+		__field(enum nvme_no_path_action, action)
+		__field(unsigned int, nr_sectors)
+	),
+	TP_fast_assign(
+		__entry->sector = bio->bi_iter.bi_sector;
+		__entry->action = action;
+		__entry->nr_sectors = bio_sectors(bio);
+		__assign_disk_name(__entry->disk, bio->bi_bdev->bd_disk);
+	),
+	TP_printk("%s%s, sector=%llu, nr_sectors=%u",
+		__print_disk_name(__entry->disk),
+		__print_symbolic(__entry->action,
+			{ NVME_NO_PATH_REQUEUE, "requeue" },
+			{ NVME_NO_PATH_FAIL, "fail" }),
+		(unsigned long long)__entry->sector, __entry->nr_sectors)
+);
+
 #endif /* CONFIG_NVME_MULTIPATH */
 
 TRACE_EVENT(nvme_sq,
