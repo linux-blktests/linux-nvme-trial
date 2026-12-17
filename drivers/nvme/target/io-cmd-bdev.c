@@ -116,6 +116,7 @@ int nvmet_bdev_ns_enable(struct nvmet_ns *ns)
 	ns->bdev = file_bdev(ns->bdev_file);
 	ns->size = bdev_nr_bytes(ns->bdev);
 	ns->blksize_shift = blksize_bits(bdev_logical_block_size(ns->bdev));
+	ns->dma_alignment = bdev_dma_alignment(ns->bdev);
 
 	ns->pi_type = 0;
 	ns->metadata_size = 0;

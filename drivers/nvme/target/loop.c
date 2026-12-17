@@ -493,6 +493,30 @@ out_disable:
 	nvme_delete_ctrl(&ctrl->ctrl);
 }
 
+/*
+ * The pages of a request go to the backend of the namespace as they are, so
+ * the DMA alignment the backend needs applies to them.
+ */
+static unsigned int nvme_loop_get_dma_alignment(struct nvme_ns *ns)
+{
+	struct nvmet_sq *sq = &to_loop_ctrl(ns->ctrl)->queues[0].nvme_sq;
+	unsigned int dma_alignment = 0;
+	struct nvmet_ns *tns;
+
+	/* the admin queue keeps the target controller around */
+	if (!percpu_ref_tryget_live(&sq->ref))
+		return 0;
+	if (sq->ctrl) {
+		rcu_read_lock();
+		tns = xa_load(&sq->ctrl->subsys->namespaces, ns->head->ns_id);
+		if (tns)
+			dma_alignment = tns->dma_alignment;
+		rcu_read_unlock();
+	}
+	percpu_ref_put(&sq->ref);
+	return dma_alignment;
+}
+
 static const struct nvme_ctrl_ops nvme_loop_ctrl_ops = {
 	.name			= "loop",
 	.module			= THIS_MODULE,
@@ -505,6 +529,7 @@ static const struct nvme_ctrl_ops nvme_loop_ctrl_ops = {
 	.delete_ctrl		= nvme_loop_delete_ctrl_host,
 	.get_address		= nvmf_get_address,
 	.get_virt_boundary	= nvme_get_virt_boundary,
+	.get_dma_alignment	= nvme_loop_get_dma_alignment,
 };
 
 static int nvme_loop_create_io_queues(struct nvme_loop_ctrl *ctrl)
