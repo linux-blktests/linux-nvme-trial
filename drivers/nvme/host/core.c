@@ -653,6 +653,7 @@ bool nvme_change_ctrl_state(struct nvme_ctrl *ctrl,
 
 	if (changed) {
 		WRITE_ONCE(ctrl->state, new_state);
+		trace_nvme_ctrl_state(ctrl, old_state, new_state);
 		wake_up_all(&ctrl->state_wq);
 	}
 
