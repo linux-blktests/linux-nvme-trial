@@ -729,6 +729,7 @@ struct nvme_ctrl_ops {
 	int (*init_dma_buf_io_ctx)(struct nvme_ctrl *ctrl,
 				   struct dma_buf_io_ctx *ctx);
 	unsigned long (*get_virt_boundary)(struct nvme_ctrl *ctrl, bool is_admin);
+	unsigned int (*get_dma_alignment)(struct nvme_ns *ns);
 };
 
 /*

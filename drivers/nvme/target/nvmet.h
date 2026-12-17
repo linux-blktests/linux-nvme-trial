@@ -106,6 +106,8 @@ struct nvmet_ns {
 	bool			readonly;
 	u32			nsid;
 	u32			blksize_shift;
+	/* the DMA alignment the backend needs for the data of a command */
+	unsigned int		dma_alignment;
 	loff_t			size;
 	u8			nguid[16];
 	uuid_t			uuid;
