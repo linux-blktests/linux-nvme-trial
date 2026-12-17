@@ -180,6 +180,54 @@ TRACE_EVENT(nvme_ctrl_state,
 #undef ctrl_state_name
 #undef show_ctrl_state
 
+#ifdef CONFIG_NVME_MULTIPATH
+TRACE_EVENT(nvme_failover,
+	TP_PROTO(struct request *req),
+	TP_ARGS(req),
+	TP_STRUCT__entry(
+		__array(char, disk, DISK_NAME_LEN)
+		__field(int, ctrl_id)
+		__field(int, qid)
+		__field(u32, nsid)
+		__field(u16, cid)
+		__field(u16, status)
+		__field(u8, opcode)
+		__field(u8, flags)
+		__field(u8, retries)
+	),
+	TP_fast_assign(
+		struct nvme_request *nr = nvme_req(req);
+		struct nvme_ns *ns = req->q->queuedata;
+
+		__entry->ctrl_id = nr->ctrl->instance;
+		__entry->qid = nvme_req_qid(req);
+		__entry->nsid = ns->head->ns_id;
+		if (nr->cmd_setup) {
+			__entry->cid = nr->cmd->common.command_id;
+			__entry->opcode = nr->cmd->common.opcode;
+		} else {
+			/* the request does not carry a command */
+			__entry->cid = 0;
+			__entry->opcode = U8_MAX;
+		}
+		__entry->flags = nr->flags;
+		__entry->retries = nr->retries;
+		__entry->status = nr->status;
+		__assign_disk_name(__entry->disk, req->q->disk);
+	),
+	TP_printk("nvme%d: %sqid=%d, cmdid=%u, nsid=%u, cmd=%s, retries=%u, flags=0x%x, status=%#x",
+		__entry->ctrl_id, __print_disk_name(__entry->disk),
+		__entry->qid, __entry->cid, __entry->nsid,
+		/*
+		 * The fabrics command type is not recorded: only I/O fails
+		 * over, and that is never a fabrics command.
+		 */
+		show_opcode_name(__entry->qid, __entry->opcode, 0),
+		__entry->retries, __entry->flags, __entry->status)
+);
+
+#endif /* CONFIG_NVME_MULTIPATH */
+
 TRACE_EVENT(nvme_sq,
 	TP_PROTO(struct request *req, __le16 sq_head, int sq_tail),
 	TP_ARGS(req, sq_head, sq_tail),

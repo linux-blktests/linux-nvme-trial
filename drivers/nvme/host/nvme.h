@@ -276,6 +276,7 @@ struct nvme_request {
 	u8			retries;
 	u8			flags;
 	u16			status;
+	bool			cmd_setup;
 #ifdef CONFIG_NVME_MULTIPATH
 	unsigned long		start_time;
 #endif
