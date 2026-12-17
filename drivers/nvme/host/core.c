@@ -740,6 +740,7 @@ static inline void nvme_clear_nvme_request(struct request *req)
 	nvme_req(req)->status = 0;
 	nvme_req(req)->retries = 0;
 	nvme_req(req)->flags = 0;
+	nvme_req(req)->cmd_setup = false;
 	req->rq_flags |= RQF_DONTPREP;
 }
 
@@ -768,6 +769,7 @@ void nvme_init_request(struct request *req, struct nvme_command *cmd)
 		req->cmd_flags |= REQ_POLLED;
 	nvme_clear_nvme_request(req);
 	memcpy(nr->cmd, cmd, sizeof(*cmd));
+	nr->cmd_setup = true;
 }
 EXPORT_SYMBOL_GPL(nvme_init_request);
 
@@ -1155,6 +1157,8 @@ blk_status_t nvme_setup_cmd(struct nvme_ns *ns, struct request *req)
 	}
 
 	cmd->common.command_id = nvme_cid(req);
+	if (!ret)
+		nvme_req(req)->cmd_setup = true;
 	trace_nvme_setup_cmd(req, cmd);
 	return ret;
 }
