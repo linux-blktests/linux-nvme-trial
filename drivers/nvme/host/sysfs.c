@@ -590,9 +590,9 @@ static ssize_t nvme_ctrl_loss_tmo_show(struct device *dev,
 	if (ctrl->opts->max_reconnects == -1)
 		return sysfs_emit(buf, "off\n");
 	/*
-	 * The reconnect count is rounded up to a multiple of the reconnect
-	 * delay, so their product can exceed the range accepted by the
-	 * store side.
+	 * ctrl_loss_tmo is stored rounded up to a multiple of
+	 * reconnect_delay, and reconnect_delay may be raised afterwards,
+	 * so the reported product can exceed INT_MAX.
 	 */
 	ctrl_loss_tmo = min_t(s64, (s64)opts->max_reconnects *
 			      opts->reconnect_delay, INT_MAX);
