@@ -512,6 +512,18 @@ static int nvmet_rdma_post_recv(struct nvmet_rdma_device *ndev,
 	return ret;
 }
 
+/*
+ * Release a response whose command capsule is not executed. The receive buffer
+ * of a queue is freed with the queue, but the one of an SRQ is shared by all
+ * queues of the device, so post it again.
+ */
+static void nvmet_rdma_drop_rsp(struct nvmet_rdma_rsp *rsp)
+{
+	if (rsp->cmd->nsrq)
+		nvmet_rdma_post_recv(rsp->queue->dev, rsp->cmd);
+	nvmet_rdma_put_rsp(rsp);
+}
+
 static void nvmet_rdma_process_wr_wait_list(struct nvmet_rdma_queue *queue)
 {
 	unsigned long flags;
@@ -1020,7 +1032,7 @@ static bool nvmet_rdma_recv_not_live(struct nvmet_rdma_queue *queue,
 		struct nvmet_rdma_rsp *rsp)
 {
 	unsigned long flags;
-	bool ret = true;
+	bool ret = true, drop = false;
 
 	spin_lock_irqsave(&queue->state_lock, flags);
 	/*
@@ -1032,8 +1044,10 @@ static bool nvmet_rdma_recv_not_live(struct nvmet_rdma_queue *queue,
 	else if (queue->state == NVMET_RDMA_Q_CONNECTING)
 		list_add_tail(&rsp->wait_list, &queue->rsp_wait_list);
 	else
-		nvmet_rdma_put_rsp(rsp);
+		drop = true;
 	spin_unlock_irqrestore(&queue->state_lock, flags);
+	if (drop)
+		nvmet_rdma_drop_rsp(rsp);
 	return ret;
 }
 
@@ -1706,23 +1720,17 @@ out_unlock:
 
 static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 {
+	struct nvmet_rdma_rsp *rsp, *tmp;
 	bool disconnect = false, live = false;
 	unsigned long flags;
+	LIST_HEAD(wait_list);
 
 	pr_debug("cm_id= %p queue->state= %d\n", queue->cm_id, queue->state);
 
 	spin_lock_irqsave(&queue->state_lock, flags);
 	switch (queue->state) {
 	case NVMET_RDMA_Q_CONNECTING:
-		while (!list_empty(&queue->rsp_wait_list)) {
-			struct nvmet_rdma_rsp *rsp;
-
-			rsp = list_first_entry(&queue->rsp_wait_list,
-					       struct nvmet_rdma_rsp,
-					       wait_list);
-			list_del(&rsp->wait_list);
-			nvmet_rdma_put_rsp(rsp);
-		}
+		list_splice_init(&queue->rsp_wait_list, &wait_list);
 		fallthrough;
 	case NVMET_RDMA_Q_LIVE:
 		live = queue->state == NVMET_RDMA_Q_LIVE;
@@ -1733,6 +1741,11 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 		break;
 	}
 	spin_unlock_irqrestore(&queue->state_lock, flags);
+
+	list_for_each_entry_safe(rsp, tmp, &wait_list, wait_list) {
+		list_del(&rsp->wait_list);
+		nvmet_rdma_drop_rsp(rsp);
+	}
 
 	if (disconnect) {
 		/*
