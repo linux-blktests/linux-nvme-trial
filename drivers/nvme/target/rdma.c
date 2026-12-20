@@ -82,6 +82,7 @@ struct nvmet_rdma_rsp {
 
 enum nvmet_rdma_queue_state {
 	NVMET_RDMA_Q_CONNECTING,
+	NVMET_RDMA_Q_ESTABLISHED,
 	NVMET_RDMA_Q_LIVE,
 	NVMET_RDMA_Q_DISCONNECTING,
 };
@@ -104,6 +105,7 @@ struct nvmet_rdma_queue {
 	struct nvmet_rdma_cmd	*cmds;
 
 	struct work_struct	release_work;
+	struct work_struct	establish_work;
 	struct list_head	rsp_wait_list;
 	struct list_head	rsp_wr_wait_list;
 	spinlock_t		rsp_wr_wait_lock;
@@ -171,6 +173,7 @@ static void nvmet_rdma_read_data_done(struct ib_cq *cq, struct ib_wc *wc);
 static void nvmet_rdma_write_data_done(struct ib_cq *cq, struct ib_wc *wc);
 static void nvmet_rdma_qp_event(struct ib_event *event, void *priv);
 static void nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue);
+static void nvmet_rdma_establish_queue_work(struct work_struct *work);
 static void nvmet_rdma_free_rsp(struct nvmet_rdma_device *ndev,
 				struct nvmet_rdma_rsp *r);
 static int nvmet_rdma_alloc_rsp(struct nvmet_rdma_device *ndev,
@@ -1036,12 +1039,14 @@ static bool nvmet_rdma_recv_not_live(struct nvmet_rdma_queue *queue,
 
 	spin_lock_irqsave(&queue->state_lock, flags);
 	/*
-	 * recheck queue state is not live to prevent a race condition
-	 * with RDMA_CM_EVENT_ESTABLISHED handler.
+	 * Recheck the queue state under the state lock to prevent a race
+	 * with nvmet_rdma_establish_queue_work(), which moves the queue to
+	 * the LIVE state.
 	 */
 	if (queue->state == NVMET_RDMA_Q_LIVE)
 		ret = false;
-	else if (queue->state == NVMET_RDMA_Q_CONNECTING)
+	else if (queue->state == NVMET_RDMA_Q_CONNECTING ||
+		 queue->state == NVMET_RDMA_Q_ESTABLISHED)
 		list_add_tail(&rsp->wait_list, &queue->rsp_wait_list);
 	else
 		drop = true;
@@ -1411,6 +1416,7 @@ static void nvmet_rdma_free_queue(struct nvmet_rdma_queue *queue)
 {
 	pr_debug("freeing queue %d\n", queue->idx);
 
+	cancel_work_sync(&queue->establish_work);
 	nvmet_sq_destroy(&queue->nvme_sq);
 	nvmet_cq_put(&queue->nvme_cq);
 
@@ -1521,6 +1527,7 @@ nvmet_rdma_alloc_queue(struct nvmet_rdma_device *ndev,
 	spin_lock_init(&queue->state_lock);
 	queue->state = NVMET_RDMA_Q_CONNECTING;
 	INIT_LIST_HEAD(&queue->rsp_wait_list);
+	INIT_WORK(&queue->establish_work, nvmet_rdma_establish_queue_work);
 	INIT_LIST_HEAD(&queue->rsp_wr_wait_list);
 	spin_lock_init(&queue->rsp_wr_wait_lock);
 	INIT_LIST_HEAD(&queue->queue_list);
@@ -1691,15 +1698,19 @@ put_device:
 	return ret;
 }
 
-static void nvmet_rdma_queue_established(struct nvmet_rdma_queue *queue)
+/*
+ * Move the queue to the LIVE state and execute the commands which were
+ * received before the queue became LIVE.
+ */
+static void nvmet_rdma_establish_queue_work(struct work_struct *work)
 {
+	struct nvmet_rdma_queue *queue =
+		container_of(work, struct nvmet_rdma_queue, establish_work);
 	unsigned long flags;
 
 	spin_lock_irqsave(&queue->state_lock, flags);
-	if (queue->state != NVMET_RDMA_Q_CONNECTING) {
-		pr_warn("trying to establish a connected queue\n");
+	if (queue->state != NVMET_RDMA_Q_ESTABLISHED)
 		goto out_unlock;
-	}
 	queue->state = NVMET_RDMA_Q_LIVE;
 
 	while (!list_empty(&queue->rsp_wait_list)) {
@@ -1718,10 +1729,36 @@ out_unlock:
 	spin_unlock_irqrestore(&queue->state_lock, flags);
 }
 
+static void nvmet_rdma_queue_established(struct nvmet_rdma_queue *queue)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->state_lock, flags);
+	if (queue->state != NVMET_RDMA_Q_CONNECTING) {
+		pr_warn("trying to establish a connected queue\n");
+		goto out_unlock;
+	}
+
+	/*
+	 * If there is no waiting command, move the queue to the LIVE state.
+	 * Otherwise, defer the command execution and the transition to the
+	 * LIVE state to nvmet_wq. This avoids acquiring nvmet locks here.
+	 */
+	if (list_empty(&queue->rsp_wait_list)) {
+		queue->state = NVMET_RDMA_Q_LIVE;
+		goto out_unlock;
+	}
+	queue->state = NVMET_RDMA_Q_ESTABLISHED;
+	queue_work(nvmet_wq, &queue->establish_work);
+
+out_unlock:
+	spin_unlock_irqrestore(&queue->state_lock, flags);
+}
+
 static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 {
 	struct nvmet_rdma_rsp *rsp, *tmp;
-	bool disconnect = false, live = false;
+	bool disconnect = false, established = false;
 	unsigned long flags;
 	LIST_HEAD(wait_list);
 
@@ -1730,10 +1767,11 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 	spin_lock_irqsave(&queue->state_lock, flags);
 	switch (queue->state) {
 	case NVMET_RDMA_Q_CONNECTING:
+	case NVMET_RDMA_Q_ESTABLISHED:
 		list_splice_init(&queue->rsp_wait_list, &wait_list);
 		fallthrough;
 	case NVMET_RDMA_Q_LIVE:
-		live = queue->state == NVMET_RDMA_Q_LIVE;
+		established = queue->state != NVMET_RDMA_Q_CONNECTING;
 		queue->state = NVMET_RDMA_Q_DISCONNECTING;
 		disconnect = true;
 		break;
@@ -1757,7 +1795,7 @@ static void __nvmet_rdma_queue_disconnect(struct nvmet_rdma_queue *queue)
 		 * release work: ib_drain_qp() moves the queue pair to the error
 		 * state, which ends the connection.
 		 */
-		if (live)
+		if (established)
 			rdma_disconnect(queue->cm_id);
 		queue_work(nvmet_wq, &queue->release_work);
 	}
