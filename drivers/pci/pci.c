@@ -2042,9 +2042,19 @@ static void pci_restore_config_space(struct pci_dev *pdev)
 /**
  * pci_restore_state - Restore the saved state of a PCI device
  * @dev: PCI device that we're dealing with
+ *
+ * Return: -EIO if config space appears inaccessible before or after
+ * restoration, or 0 otherwise.
  */
-void pci_restore_state(struct pci_dev *dev)
+int pci_restore_state(struct pci_dev *dev)
 {
+	int ret = 0;
+
+	if (!pci_dev_config_accessible(dev, "restore state")) {
+		ret = -EIO;
+		goto out;
+	}
+
 	pci_restore_pcie_state(dev);
 	pci_restore_pasid_state(dev);
 	pci_restore_pri_state(dev);
@@ -2067,7 +2077,13 @@ void pci_restore_state(struct pci_dev *dev)
 	pci_restore_acs_state(dev);
 	pci_restore_iov_state(dev);
 
+	/* The device may have disappeared during restoration. */
+	if (!pci_dev_config_accessible(dev, "restore state"))
+		ret = -EIO;
+
+out:
 	dev->state_saved = false;
+	return ret;
 }
 EXPORT_SYMBOL(pci_restore_state);
 
@@ -5337,12 +5353,13 @@ static void pci_dev_save_and_disable(struct pci_dev *dev)
 	pci_write_config_word(dev, PCI_COMMAND, PCI_COMMAND_INTX_DISABLE);
 }
 
-static void pci_dev_restore(struct pci_dev *dev)
+static int pci_dev_restore(struct pci_dev *dev)
 {
 	const struct pci_error_handlers *err_handler =
 			dev->driver ? dev->driver->err_handler : NULL;
+	int ret;
 
-	pci_restore_state(dev);
+	ret = pci_restore_state(dev);
 
 	/*
 	 * dev->driver->err_handler->reset_done() is protected against
@@ -5350,9 +5367,11 @@ static void pci_dev_restore(struct pci_dev *dev)
 	 * the caller.
 	 */
 	if (err_handler && err_handler->reset_done)
-		err_handler->reset_done(dev);
+		err_handler->reset_done(dev, ret);
 	else if (dev->driver)
 		pci_warn(dev, "reset done");
+
+	return ret;
 }
 
 /* dev->reset_methods[] is a 0-terminated list of indices into this array */
@@ -5470,13 +5489,13 @@ void pci_init_reset_methods(struct pci_dev *dev)
  * from __pci_reset_function_locked() in that it saves and restores device state
  * over the reset and takes the PCI device lock.
  *
- * Returns 0 if the device function was successfully reset or negative if the
- * device doesn't support resetting a single function.
+ * Return: 0 on success, a negative error code if the reset failed, or the
+ * restoration error if the reset succeeded but restoring PCI state failed.
  */
 int pci_reset_function(struct pci_dev *dev)
 {
 	struct pci_dev *bridge;
-	int rc;
+	int rc, restore_rc;
 
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
@@ -5494,13 +5513,13 @@ int pci_reset_function(struct pci_dev *dev)
 
 	rc = __pci_reset_function_locked(dev);
 
-	pci_dev_restore(dev);
+	restore_rc = pci_dev_restore(dev);
 	pci_dev_unlock(dev);
 
 	if (bridge)
 		pci_dev_unlock(bridge);
 
-	return rc;
+	return rc ?: restore_rc;
 }
 EXPORT_SYMBOL_GPL(pci_reset_function);
 
@@ -5520,12 +5539,12 @@ EXPORT_SYMBOL_GPL(pci_reset_function);
  *
  * Context: The caller must hold the device lock.
  *
- * Return: 0 if the device function was successfully reset or negative if the
- * device doesn't support resetting a single function.
+ * Return: 0 on success, a negative error code if the reset failed, or the
+ * restoration error if the reset succeeded but restoring PCI state failed.
  */
 int pci_reset_function_locked(struct pci_dev *dev)
 {
-	int rc;
+	int rc, restore_rc;
 
 	device_lock_assert(&dev->dev);
 
@@ -5536,9 +5555,9 @@ int pci_reset_function_locked(struct pci_dev *dev)
 
 	rc = __pci_reset_function_locked(dev);
 
-	pci_dev_restore(dev);
+	restore_rc = pci_dev_restore(dev);
 
-	return rc;
+	return rc ?: restore_rc;
 }
 EXPORT_SYMBOL_GPL(pci_reset_function_locked);
 
@@ -5550,7 +5569,7 @@ EXPORT_SYMBOL_GPL(pci_reset_function_locked);
  */
 int pci_try_reset_function(struct pci_dev *dev)
 {
-	int rc;
+	int rc, restore_rc;
 
 	if (!pci_reset_supported(dev))
 		return -ENOTTY;
@@ -5560,10 +5579,10 @@ int pci_try_reset_function(struct pci_dev *dev)
 
 	pci_dev_save_and_disable(dev);
 	rc = __pci_reset_function_locked(dev);
-	pci_dev_restore(dev);
+	restore_rc = pci_dev_restore(dev);
 	pci_dev_unlock(dev);
 
-	return rc;
+	return rc ?: restore_rc;
 }
 EXPORT_SYMBOL_GPL(pci_try_reset_function);
 
