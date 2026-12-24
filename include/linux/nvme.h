@@ -770,6 +770,39 @@ struct nvme_fw_slot_info_log {
 	__u8			rsvd64[448];
 };
 
+struct nvme_sanitize_log_page {
+	__le16			sprog;
+	__le16			sstat;
+	__le32			scdw10;
+	__le32			eto;
+	__le32			etbe;
+	__le32			etce;
+	__le32			etodmm;
+	__le32			etbenmm;
+	__le32			etcenmm;
+	__le32			etpvds;
+	__u8			ssi;
+	__u8			rsvd37[3];
+	__le32			mnsoip;
+	__le32			stnsid;
+	__u8			rsvd48[464];
+};
+
+enum {
+	NVME_SANITIZE_SSTAT_SOS_MASK			= 0x7,
+	NVME_SANITIZE_SSTAT_SOS_NEVER_STARTED		= 0,
+	NVME_SANITIZE_SSTAT_SOS_SANITIZED		= 1,
+	NVME_SANITIZE_SSTAT_SOS_SANITIZING		= 2,
+	NVME_SANITIZE_SSTAT_SOS_FAILED			= 3,
+	NVME_SANITIZE_SSTAT_SOS_UNEXPECTED_DEALLOC	= 4,
+};
+
+enum {
+	NVME_SANITIZE_SSI_SANS_MASK			= 0xf,
+	NVME_SANITIZE_SSI_FAILS_SHIFT			= 4,
+	NVME_SANITIZE_SSI_SANS_MEDIA_VERIFICATION	= 5,
+};
+
 enum {
 	NVME_CMD_EFFECTS_CSUPP		= 1 << 0,
 	NVME_CMD_EFFECTS_LBCC		= 1 << 1,
@@ -859,6 +892,13 @@ enum {
 	NVME_AER_SMART_RELIABILITY	= 0x00,
 	NVME_AER_SMART_TEMP_THRESH	= 0x01,
 	NVME_AER_SMART_SPARE_THRESH	= 0x02,
+};
+
+enum {
+	NVME_AER_CSS_NVM_RESERVATION			= 0x00,
+	NVME_AER_CSS_NVM_SANITIZE_COMPLETED		= 0x01,
+	NVME_AER_CSS_NVM_UNEXPECTED_SANITIZE_DEALLOC	= 0x02,
+	NVME_AER_CSS_NVM_SANITIZE_MEDIA_VERIFICATION	= 0x03,
 };
 
 enum {
@@ -1420,6 +1460,7 @@ enum {
 	NVME_LOG_FDP_CONFIGS	= 0x20,
 	NVME_LOG_DISC		= 0x70,
 	NVME_LOG_RESERVATION	= 0x80,
+	NVME_LOG_SANITIZE	= 0x81,
 	NVME_FWACT_REPL		= (0 << 3),
 	NVME_FWACT_REPL_ACTV	= (1 << 3),
 	NVME_FWACT_ACTV		= (2 << 3),
