@@ -176,34 +176,31 @@ static void nvmet_execute_get_log_page_error(struct nvmet_req *req)
 {
 	struct nvmet_ctrl *ctrl = req->sq->ctrl;
 	unsigned long flags;
-	u32 offset = 0;
-	u32 len;
+	size_t offset = 0;
 	u64 slot;
 	u64 i;
-	u16 status = 0;
+	u16 status;
 
+	status = nvmet_check_log_page_offset(req,
+					     sizeof(ctrl->slots));
+	if (status)
+		goto out;
 	status = nvmet_zero_sgl(req, 0, req->transfer_len);
-	if (status) {
-		nvmet_req_complete(req, status);
-		return;
-	}
-
-	len = min_t(u32, req->transfer_len,
-		    NVMET_ERROR_LOG_SLOTS * sizeof(struct nvme_error_slot));
+	if (status)
+		goto out;
 
 	spin_lock_irqsave(&ctrl->error_lock, flags);
 
 	/*
 	 * The NVMe base specification requires the most recent error to be
 	 * the first log entry, so walk the ring backwards from the slot of
-	 * the last error and stop at the end of the requested buffer.
+	 * the last error and copy only the requested range.
 	 */
 	slot = ctrl->err_counter % NVMET_ERROR_LOG_SLOTS;
 
-	for (i = 0; i < NVMET_ERROR_LOG_SLOTS &&
-	     offset + sizeof(struct nvme_error_slot) <= len; i++) {
-		status = nvmet_copy_to_sgl(req, offset, &ctrl->slots[slot],
-					   sizeof(struct nvme_error_slot));
+	for (i = 0; i < NVMET_ERROR_LOG_SLOTS; i++) {
+		status = nvmet_copy_log_segment(req, &ctrl->slots[slot], offset,
+						sizeof(struct nvme_error_slot));
 		if (status)
 			break;
 
@@ -214,6 +211,7 @@ static void nvmet_execute_get_log_page_error(struct nvmet_req *req)
 		offset += sizeof(struct nvme_error_slot);
 	}
 	spin_unlock_irqrestore(&ctrl->error_lock, flags);
+out:
 	nvmet_req_complete(req, status);
 }
 
@@ -570,45 +568,44 @@ static void nvmet_execute_get_log_page_ana(struct nvmet_req *req)
 	u16 ngrps = 0;
 	u16 status;
 
-	/*
-	 * The header and one descriptor per enabled group are the only bytes
-	 * written below; zero the whole transfer first so the unwritten tail
-	 * does not leak stale kernel memory to the host.
-	 */
+	status = nvmet_check_log_page_offset(req, SIZE_MAX);
+	if (status)
+		goto out;
+
 	status = nvmet_zero_sgl(req, 0, req->transfer_len);
 	if (status)
 		goto out;
 
-	status = NVME_SC_INTERNAL;
 	desc = kmalloc_flex(*desc, nsids, NVMET_MAX_NAMESPACES);
-	if (!desc)
+	if (!desc) {
+		status = NVME_SC_INTERNAL;
 		goto out;
+	}
 
+	status = NVME_SC_SUCCESS;
 	down_read(&nvmet_ana_sem);
 	for (grpid = 1; grpid <= NVMET_MAX_ANAGRPS; grpid++) {
 		if (!nvmet_ana_group_enabled[grpid])
 			continue;
 		len = nvmet_format_ana_group(req, grpid, desc);
-		status = nvmet_copy_to_sgl(req, offset, desc, len);
+		status = nvmet_copy_log_segment(req, desc, offset, len);
 		if (status)
 			break;
 		offset += len;
 		ngrps++;
 	}
-	for ( ; grpid <= NVMET_MAX_ANAGRPS; grpid++) {
-		if (nvmet_ana_group_enabled[grpid])
-			ngrps++;
+	if (!status)
+		status = nvmet_check_log_page_offset(req, offset);
+	if (!status) {
+		hdr.chgcnt = cpu_to_le64(nvmet_ana_chgcnt);
+		hdr.ngrps = cpu_to_le16(ngrps);
+		status = nvmet_copy_log_segment(req, &hdr, 0, sizeof(hdr));
+		if (!status)
+			nvmet_clear_aen_bit(req, NVME_AEN_BIT_ANA_CHANGE);
 	}
-
-	hdr.chgcnt = cpu_to_le64(nvmet_ana_chgcnt);
-	hdr.ngrps = cpu_to_le16(ngrps);
-	nvmet_clear_aen_bit(req, NVME_AEN_BIT_ANA_CHANGE);
 	up_read(&nvmet_ana_sem);
 
 	kfree(desc);
-
-	/* copy the header last once we know the number of groups */
-	status = nvmet_copy_to_sgl(req, 0, &hdr, sizeof(hdr));
 out:
 	nvmet_req_complete(req, status);
 }
