@@ -472,21 +472,24 @@ static void nvmet_execute_get_log_changed_ns(struct nvmet_req *req)
 	u16 status = NVME_SC_INTERNAL;
 	size_t len;
 
-	if (req->transfer_len != NVME_MAX_CHANGED_NAMESPACES * sizeof(__le32))
-		goto out;
-
 	mutex_lock(&ctrl->lock);
 	if (ctrl->nr_changed_ns == U32_MAX)
 		len = sizeof(__le32);
 	else
 		len = ctrl->nr_changed_ns * sizeof(__le32);
-	status = nvmet_copy_to_sgl(req, 0, ctrl->changed_ns_list, len);
+	status = nvmet_check_log_page_offset(req,
+					     NVME_MAX_CHANGED_NAMESPACES * sizeof(__le32));
 	if (!status)
-		status = nvmet_zero_sgl(req, len, req->transfer_len - len);
-	ctrl->nr_changed_ns = 0;
-	nvmet_clear_aen_bit(req, NVME_AEN_BIT_NS_ATTR);
+		status = nvmet_zero_sgl(req, 0, req->transfer_len);
+	if (!status)
+		status = nvmet_copy_log_segment(req, ctrl->changed_ns_list,
+						0, len);
+	if (!status) {
+		if (!(le32_to_cpu(req->cmd->common.cdw10) & BIT(15)))
+			ctrl->nr_changed_ns = 0;
+		nvmet_clear_aen_bit(req, NVME_AEN_BIT_NS_ATTR);
+	}
 	mutex_unlock(&ctrl->lock);
-out:
 	nvmet_req_complete(req, status);
 }
 
