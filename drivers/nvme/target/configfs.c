@@ -2463,6 +2463,7 @@ static const struct config_item_type nvmet_hosts_type = {
 };
 
 static struct config_group nvmet_hosts_group;
+static struct configfs_subsystem nvmet_configfs_subsystem;
 
 static ssize_t nvmet_root_discovery_nqn_show(struct config_item *item,
 					     char *page)
@@ -2491,6 +2492,7 @@ static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
 	if (!new_nqn)
 		return -ENOMEM;
 
+	mutex_lock(&nvmet_configfs_subsystem.su_mutex);
 	down_write(&nvmet_config_sem);
 	list_for_each(entry, &nvmet_subsystems_group.cg_children) {
 		struct config_item *item =
@@ -2499,6 +2501,7 @@ static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
 		if (!strncmp(config_item_name(item), page, len)) {
 			pr_err("duplicate NQN %s\n", config_item_name(item));
 			up_write(&nvmet_config_sem);
+			mutex_unlock(&nvmet_configfs_subsystem.su_mutex);
 			kfree(new_nqn);
 			return -EINVAL;
 		}
@@ -2508,6 +2511,7 @@ static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
 	nvmet_disc_subsys->subsysnqn = new_nqn;
 	mutex_unlock(&nvmet_disc_subsys->lock);
 	up_write(&nvmet_config_sem);
+	mutex_unlock(&nvmet_configfs_subsystem.su_mutex);
 
 	kfree(old_nqn);
 	return len;
