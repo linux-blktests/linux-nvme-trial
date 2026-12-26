@@ -88,6 +88,7 @@ enum nvme_rdma_queue_flags {
 	NVME_RDMA_Q_ALLOCATED		= 0,
 	NVME_RDMA_Q_LIVE		= 1,
 	NVME_RDMA_Q_TR_READY		= 2,
+	NVME_RDMA_Q_CM_CLOSING		= 3,
 };
 
 struct nvme_rdma_queue {
@@ -443,18 +444,27 @@ static void nvme_rdma_destroy_queue_ib(struct nvme_rdma_queue *queue)
 		ib_mr_pool_destroy(queue->qp, &queue->qp->sig_mrs);
 	ib_mr_pool_destroy(queue->qp, &queue->qp->rdma_mrs);
 
-	/*
-	 * The cm_id object might have been destroyed during RDMA connection
-	 * establishment error flow to avoid getting other cma events, thus
-	 * the destruction of the QP shouldn't use rdma_cm API.
-	 */
-	ib_destroy_qp(queue->qp);
+	rdma_destroy_qp(queue->cm_id);
 	nvme_rdma_free_cq(queue);
 
 	nvme_rdma_free_ring(ibdev, queue->rsp_ring, queue->queue_size,
 			sizeof(struct nvme_completion), DMA_FROM_DEVICE);
 
 	nvme_rdma_dev_put(dev);
+}
+
+/*
+ * The cm_id keeps the RDMA device from being torn down, so it must go last.
+ * Close it to further CM events first, as they may use the QP.
+ */
+static void nvme_rdma_destroy_queue_cm(struct nvme_rdma_queue *queue)
+{
+	rdma_lock_handler(queue->cm_id);
+	set_bit(NVME_RDMA_Q_CM_CLOSING, &queue->flags);
+	nvme_rdma_destroy_queue_ib(queue);
+	rdma_unlock_handler(queue->cm_id);
+
+	rdma_destroy_id(queue->cm_id);
 }
 
 static int nvme_rdma_get_max_fr_pages(struct ib_device *ibdev, bool pi_support)
@@ -589,6 +599,7 @@ static int nvme_rdma_alloc_queue(struct nvme_rdma_queue *queue)
 	else
 		queue->pi_support = false;
 	init_completion(&queue->cm_done);
+	clear_bit(NVME_RDMA_Q_CM_CLOSING, &queue->flags);
 
 	if (idx > 0)
 		queue->cmnd_capsule_len = ctrl->ctrl.ioccsz * 16;
@@ -629,8 +640,7 @@ static int nvme_rdma_alloc_queue(struct nvme_rdma_queue *queue)
 	return 0;
 
 out_destroy_cm_id:
-	rdma_destroy_id(queue->cm_id);
-	nvme_rdma_destroy_queue_ib(queue);
+	nvme_rdma_destroy_queue_cm(queue);
 out_destroy_mutex:
 	mutex_destroy(&queue->queue_lock);
 	return ret;
@@ -658,8 +668,7 @@ static void nvme_rdma_free_queue(struct nvme_rdma_queue *queue)
 	if (!test_and_clear_bit(NVME_RDMA_Q_ALLOCATED, &queue->flags))
 		return;
 
-	rdma_destroy_id(queue->cm_id);
-	nvme_rdma_destroy_queue_ib(queue);
+	nvme_rdma_destroy_queue_cm(queue);
 	mutex_destroy(&queue->queue_lock);
 }
 
@@ -1921,6 +1930,9 @@ static int nvme_rdma_cm_handler(struct rdma_cm_id *cm_id,
 		rdma_event_msg(ev->event), ev->event,
 		ev->status, cm_id);
 
+	if (test_bit(NVME_RDMA_Q_CM_CLOSING, &queue->flags))
+		return 0;
+
 	switch (ev->event) {
 	case RDMA_CM_EVENT_ADDR_RESOLVED:
 		cm_error = nvme_rdma_addr_resolved(queue);
@@ -1952,7 +1964,11 @@ static int nvme_rdma_cm_handler(struct rdma_cm_id *cm_id,
 		nvme_rdma_error_recovery(queue->ctrl);
 		break;
 	case RDMA_CM_EVENT_DEVICE_REMOVAL:
-		/* device removal is handled via the ib_client API */
+		/*
+		 * Teardown is handled via the ib_client API, but no further
+		 * CM event will arrive: wake a queue still connecting.
+		 */
+		cm_error = -ENODEV;
 		break;
 	default:
 		dev_err(queue->ctrl->ctrl.device,
