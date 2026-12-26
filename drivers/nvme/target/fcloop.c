@@ -279,6 +279,7 @@ struct fcloop_fcpreq {
 	bool				active;
 	bool				aborted;
 	refcount_t			ref;
+	wait_queue_head_t		active_wait;
 	struct work_struct		fcp_rcv_work;
 	struct work_struct		abort_rcv_work;
 	struct work_struct		tio_done_work;
@@ -737,6 +738,15 @@ fcloop_fcp_abort_recv_work(struct work_struct *work)
 		nvmet_fc_rcv_fcp_abort(tfcp_req->tport->targetport,
 					&tfcp_req->tgt_fcp_req);
 
+	/*
+	 * No new op can use the host buffers, as tfcp_req->fcpreq is NULL
+	 * now. Wait for an op that is already copying to finish.
+	 */
+	spin_lock_irq(&tfcp_req->reqlock);
+	wait_event_lock_irq(tfcp_req->active_wait, !tfcp_req->active,
+			    tfcp_req->reqlock);
+	spin_unlock_irq(&tfcp_req->reqlock);
+
 	fcloop_call_host_done(fcpreq, tfcp_req, -ECANCELED);
 	/* call_host_done releases reference for abort downcall */
 }
@@ -787,6 +797,7 @@ fcloop_fcp_req(struct nvme_fc_local_port *localport,
 	tfcp_req->tport = rport->targetport->private;
 	tfcp_req->inistate = INI_IO_START;
 	spin_lock_init(&tfcp_req->reqlock);
+	init_waitqueue_head(&tfcp_req->active_wait);
 	INIT_WORK(&tfcp_req->fcp_rcv_work, fcloop_fcp_recv_work);
 	INIT_WORK(&tfcp_req->abort_rcv_work, fcloop_fcp_abort_recv_work);
 	INIT_WORK(&tfcp_req->tio_done_work, fcloop_tgt_fcprqst_done_work);
@@ -877,6 +888,7 @@ fcloop_fcp_op(struct nvmet_fc_target_port *tgtport,
 		/* target transport has aborted i/o prior */
 		spin_lock_irqsave(&tfcp_req->reqlock, flags);
 		tfcp_req->active = false;
+		wake_up(&tfcp_req->active_wait);
 		spin_unlock_irqrestore(&tfcp_req->reqlock, flags);
 		tgt_fcpreq->transferred_length = 0;
 		tgt_fcpreq->fcp_error = -ECANCELED;
@@ -936,6 +948,7 @@ fcloop_fcp_op(struct nvmet_fc_target_port *tgtport,
 
 	spin_lock_irqsave(&tfcp_req->reqlock, flags);
 	tfcp_req->active = false;
+	wake_up(&tfcp_req->active_wait);
 	spin_unlock_irqrestore(&tfcp_req->reqlock, flags);
 
 	tgt_fcpreq->transferred_length = xfrlen;
