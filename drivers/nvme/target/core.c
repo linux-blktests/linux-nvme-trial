@@ -1872,6 +1872,8 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 	memcpy(ctrl->hostnqn, args->hostnqn, NVMF_NQN_SIZE);
 	if (args->hostid)
 		uuid_copy(&ctrl->hostid, args->hostid);
+	/* Set before the controller can be found by I/O queue Connect */
+	ctrl->admin_tls_keyid = nvmet_queue_tls_keyid(args->sq);
 
 	kref_init(&ctrl->ref);
 	ctrl->subsys = subsys;
@@ -1896,6 +1898,20 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 	ctrl->err_counter = 0;
 	spin_lock_init(&ctrl->error_lock);
 
+	/*
+	 * Set up authentication before the controller is added to
+	 * subsys->ctrls, where an I/O queue Connect can find it.
+	 */
+	dhchap_status = nvmet_setup_auth(ctrl, args->sq, false);
+	if (dhchap_status) {
+		pr_err("Failed to setup authentication, dhchap status %u\n",
+		       dhchap_status);
+		if (dhchap_status == NVME_AUTH_DHCHAP_FAILURE_FAILED)
+			args->status =
+				NVME_SC_CONNECT_INVALID_HOST | NVME_STATUS_DNR;
+		goto out_destroy_auth;
+	}
+
 	down_read(&nvmet_config_sem);
 	mutex_lock(&subsys->lock);
 
@@ -1905,7 +1921,7 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 
 	ctrl->sqs = kzalloc_objs(struct nvmet_sq *, ctrl->max_qid + 1);
 	if (!ctrl->sqs)
-		goto out_free_changed_ns_list;
+		goto out_unlock;
 
 	ctrl->cqs = kzalloc_objs(struct nvmet_cq *, ctrl->max_qid + 1);
 	if (!ctrl->cqs)
@@ -1931,19 +1947,6 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 
 	nvmet_start_keep_alive_timer(ctrl);
 
-	dhchap_status = nvmet_setup_auth(ctrl, args->sq, false);
-	if (dhchap_status) {
-		pr_err("Failed to setup authentication, dhchap status %u\n",
-		       dhchap_status);
-		nvmet_ctrl_put(ctrl);
-		if (dhchap_status == NVME_AUTH_DHCHAP_FAILURE_FAILED)
-			args->status =
-				NVME_SC_CONNECT_INVALID_HOST | NVME_STATUS_DNR;
-		else
-			args->status = NVME_SC_INTERNAL;
-		return NULL;
-	}
-
 	args->status = NVME_SC_SUCCESS;
 
 	pr_info("Created %s controller %d for subsystem %s for NQN %s%s%s%s.\n",
@@ -1961,9 +1964,11 @@ out_free_cqs:
 	kfree(ctrl->cqs);
 out_free_sqs:
 	kfree(ctrl->sqs);
-out_free_changed_ns_list:
+out_unlock:
 	mutex_unlock(&subsys->lock);
 	up_read(&nvmet_config_sem);
+out_destroy_auth:
+	nvmet_destroy_auth(ctrl);
 	kfree(ctrl->changed_ns_list);
 out_free_ctrl:
 	kfree(ctrl);
