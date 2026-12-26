@@ -91,6 +91,7 @@ enum nvme_tcp_send_state {
 	NVME_TCP_SEND_H2C_PDU,
 	NVME_TCP_SEND_DATA,
 	NVME_TCP_SEND_DDGST,
+	NVME_TCP_SEND_DONE,
 };
 
 struct nvme_tcp_request {
@@ -716,6 +717,42 @@ static bool nvme_tcp_data_in_short(struct nvme_tcp_queue *queue,
 	return true;
 }
 
+/*
+ * NVMe has no short write: a write that completes successfully must
+ * have transmitted all of its data-out payload.
+ */
+static bool nvme_tcp_data_out_short(struct nvme_tcp_queue *queue,
+				    struct request *rq)
+{
+	struct nvme_tcp_request *req = blk_mq_rq_to_pdu(rq);
+
+	if (le16_to_cpu(req->status) >> 1)
+		return false;
+	if (req_op(rq) != REQ_OP_WRITE || !req->data_len)
+		return false;
+	if (likely(req->data_sent == req->data_len))
+		return false;
+
+	dev_err(queue->ctrl->ctrl.device,
+		"queue %d tag %#x short data-out: sent %zu of %u\n",
+		nvme_tcp_queue_id(queue), rq->tag,
+		req->data_sent, req->data_len);
+	return true;
+}
+
+static bool nvme_tcp_req_tx_done(struct request *rq)
+{
+	struct nvme_tcp_request *req = blk_mq_rq_to_pdu(rq);
+
+	if (unlikely(!blk_mq_request_started(rq) ||
+		     blk_mq_request_completed(rq)))
+		return false;
+
+	/* Pair with smp_wmb() in nvme_tcp_queue_rq(). */
+	smp_rmb();
+	return READ_ONCE(req->state) == NVME_TCP_SEND_DONE;
+}
+
 static int nvme_tcp_process_nvme_cqe(struct nvme_tcp_queue *queue,
 		struct nvme_completion *cqe)
 {
@@ -732,12 +769,21 @@ static int nvme_tcp_process_nvme_cqe(struct nvme_tcp_queue *queue,
 	}
 
 	req = blk_mq_rq_to_pdu(rq);
+	if (unlikely(!nvme_tcp_req_tx_done(rq))) {
+		dev_err(queue->ctrl->ctrl.device,
+			"queue %d tag %#x unexpected completion while sending\n",
+			nvme_tcp_queue_id(queue), rq->tag);
+		return -EPROTO;
+	}
+
 	if (req->status == cpu_to_le16(NVME_SC_SUCCESS))
 		req->status = cqe->status;
 
-	if (unlikely(nvme_tcp_data_in_short(queue, rq)))
+	if (unlikely(nvme_tcp_data_in_short(queue, rq) ||
+		     nvme_tcp_data_out_short(queue, rq)))
 		return -EPROTO;
 
+	WRITE_ONCE(req->state, NVME_TCP_SEND_CMD_PDU);
 	if (!nvme_try_complete_req(rq, req->status, cqe->result))
 		nvme_complete_rq(rq);
 	queue->nr_cqe++;
@@ -767,6 +813,13 @@ static int nvme_tcp_handle_c2h_data(struct nvme_tcp_queue *queue,
 	}
 
 	req = blk_mq_rq_to_pdu(rq);
+	if (unlikely(!nvme_tcp_req_tx_done(rq))) {
+		dev_err(queue->ctrl->ctrl.device,
+			"queue %d tag %#x unexpected c2hdata while sending\n",
+			nvme_tcp_queue_id(queue), rq->tag);
+		return -EPROTO;
+	}
+
 	if (!blk_rq_payload_bytes(rq) || !req->curr_bio || !req->data_len) {
 		dev_err(queue->ctrl->ctrl.device,
 			"queue %d tag %#x unexpected data\n",
@@ -828,7 +881,7 @@ static void nvme_tcp_setup_h2c_data_pdu(struct nvme_tcp_request *req)
 	u8 hdgst = nvme_tcp_hdgst_len(queue);
 	u8 ddgst = nvme_tcp_ddgst_len(queue);
 
-	req->state = NVME_TCP_SEND_H2C_PDU;
+	WRITE_ONCE(req->state, NVME_TCP_SEND_H2C_PDU);
 	req->offset = 0;
 	req->pdu_len = min(req->h2cdata_left, queue->maxh2cdata);
 	req->pdu_sent = 0;
@@ -884,6 +937,15 @@ static int nvme_tcp_handle_r2t(struct nvme_tcp_queue *queue,
 		return -EPROTO;
 	}
 
+	if (unlikely(!nvme_tcp_req_tx_done(rq) ||
+		     llist_on_list(&req->lentry) ||
+		     !list_empty(&req->entry))) {
+		dev_err(queue->ctrl->ctrl.device,
+			"req %d unexpected r2t while processing request\n",
+			rq->tag);
+		return -EPROTO;
+	}
+
 	if (unlikely(r2t_length > req->data_len - req->data_sent)) {
 		dev_err(queue->ctrl->ctrl.device,
 			"req %d r2t len %u exceeded data len %u (%zu sent)\n",
@@ -895,14 +957,6 @@ static int nvme_tcp_handle_r2t(struct nvme_tcp_queue *queue,
 		dev_err(queue->ctrl->ctrl.device,
 			"req %d unexpected r2t offset %u (expected %zu)\n",
 			rq->tag, r2t_offset, req->data_sent);
-		return -EPROTO;
-	}
-
-	if (llist_on_list(&req->lentry) ||
-	    !list_empty(&req->entry)) {
-		dev_err(queue->ctrl->ctrl.device,
-			"req %d unexpected r2t while processing request\n",
-			rq->tag);
 		return -EPROTO;
 	}
 
@@ -1097,6 +1151,7 @@ static int nvme_tcp_recv_data(struct nvme_tcp_queue *queue, struct sk_buff *skb,
 			if (pdu->hdr.flags & NVME_TCP_F_DATA_SUCCESS) {
 				if (unlikely(nvme_tcp_data_in_short(queue, rq)))
 					return -EPROTO;
+				WRITE_ONCE(req->state, NVME_TCP_SEND_CMD_PDU);
 				nvme_tcp_end_request(rq,
 						le16_to_cpu(req->status));
 				queue->nr_cqe++;
@@ -1148,6 +1203,7 @@ static int nvme_tcp_recv_ddgst(struct nvme_tcp_queue *queue,
 		if (unlikely(nvme_tcp_data_in_short(queue, rq)))
 			return -EPROTO;
 
+		WRITE_ONCE(req->state, NVME_TCP_SEND_CMD_PDU);
 		nvme_tcp_end_request(rq, le16_to_cpu(req->status));
 		queue->nr_cqe++;
 	}
@@ -1314,13 +1370,10 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 			nvme_tcp_ddgst_update(&queue->snd_crc, page,
 					offset, ret);
 
-		/*
-		 * update the request iterator except for the last payload send
-		 * in the request where we don't want to modify it as we may
-		 * compete with the RX path completing the request.
-		 */
 		if (req_data_sent + ret < req_data_len)
 			nvme_tcp_advance_req(req, ret);
+		else
+			req->data_sent = req_data_len;
 
 		/* fully successful last send in current PDU */
 		if (last && ret == len) {
@@ -1329,11 +1382,11 @@ static int nvme_tcp_try_send_data(struct nvme_tcp_request *req)
 					nvme_tcp_ddgst_final(queue->snd_crc);
 				req->state = NVME_TCP_SEND_DDGST;
 				req->offset = 0;
+			} else if (h2cdata_left) {
+				nvme_tcp_setup_h2c_data_pdu(req);
 			} else {
-				if (h2cdata_left)
-					nvme_tcp_setup_h2c_data_pdu(req);
-				else
-					nvme_tcp_done_send_req(queue);
+				WRITE_ONCE(req->state, NVME_TCP_SEND_DONE);
+				nvme_tcp_done_send_req(queue);
 			}
 			return 1;
 		}
@@ -1381,6 +1434,7 @@ static int nvme_tcp_try_send_cmd_pdu(struct nvme_tcp_request *req)
 			if (queue->data_digest)
 				queue->snd_crc = NVME_TCP_CRC_SEED;
 		} else {
+			WRITE_ONCE(req->state, NVME_TCP_SEND_DONE);
 			nvme_tcp_done_send_req(queue);
 			if (unlikely(is_async))
 				atomic_set_release(&queue->ctrl->async_req_state,
@@ -1446,10 +1500,12 @@ static int nvme_tcp_try_send_ddgst(struct nvme_tcp_request *req)
 		return ret;
 
 	if (offset + ret == NVME_TCP_DIGEST_LENGTH) {
-		if (h2cdata_left)
+		if (h2cdata_left) {
 			nvme_tcp_setup_h2c_data_pdu(req);
-		else
+		} else {
+			WRITE_ONCE(req->state, NVME_TCP_SEND_DONE);
 			nvme_tcp_done_send_req(queue);
+		}
 		return 1;
 	}
 
@@ -1483,7 +1539,7 @@ static int nvme_tcp_try_send(struct nvme_tcp_queue *queue)
 		ret = nvme_tcp_try_send_cmd_pdu(req);
 		if (ret <= 0)
 			goto done;
-		if (!nvme_tcp_has_inline_data(req))
+		if (!queue->request)
 			goto out;
 	}
 
@@ -1497,6 +1553,8 @@ static int nvme_tcp_try_send(struct nvme_tcp_queue *queue)
 		ret = nvme_tcp_try_send_data(req);
 		if (ret <= 0)
 			goto done;
+		if (!queue->request)
+			goto out;
 	}
 
 	if (req->state == NVME_TCP_SEND_DDGST)
@@ -1585,32 +1643,26 @@ static void nvme_tcp_io_work(struct work_struct *w)
 
 	do {
 		bool pending = false;
-		bool got_send_mutex = false;
 		int result;
 
-		if (mutex_trylock(&queue->send_mutex)) {
-			got_send_mutex = true;
-			result = nvme_tcp_try_send(queue);
+		mutex_lock(&queue->send_mutex);
+		result = nvme_tcp_try_send(queue);
+		if (result > 0) {
+			pending = true;
+		} else if (unlikely(result < 0)) {
 			mutex_unlock(&queue->send_mutex);
-			if (result > 0)
-				pending = true;
-			else if (unlikely(result < 0))
-				break;
+			break;
 		}
 
 		result = nvme_tcp_try_recv(queue);
+		mutex_unlock(&queue->send_mutex);
 		if (result > 0)
 			pending = true;
 		else if (unlikely(result < 0))
 			return;
 
-		/*
-		 * did we get some space after spending time in recv?
-		 * Only check this if we could take send_mutex. Otherwise
-		 * the task holding it sends the requests and queues io_work
-		 * again after it releases the mutex.
-		 */
-		if (got_send_mutex && nvme_tcp_queue_has_pending(queue) &&
+		/* did we get some space after spending time in recv? */
+		if (nvme_tcp_queue_has_pending(queue) &&
 		    sk_stream_is_writeable(queue->sock->sk))
 			pending = true;
 
@@ -3379,7 +3431,7 @@ static blk_status_t nvme_tcp_setup_cmd_pdu(struct nvme_ns *ns,
 	if (ret)
 		return ret;
 
-	req->state = NVME_TCP_SEND_CMD_PDU;
+	WRITE_ONCE(req->state, NVME_TCP_SEND_CMD_PDU);
 	req->status = cpu_to_le16(NVME_SC_SUCCESS);
 	req->offset = 0;
 	req->data_sent = 0;
@@ -3456,6 +3508,8 @@ static blk_status_t nvme_tcp_queue_rq(struct blk_mq_hw_ctx *hctx,
 	if (unlikely(ret))
 		return ret;
 
+	/* Publish SEND_CMD_PDU before nvme_start_request() exposes rq. */
+	smp_wmb();
 	nvme_start_request(rq);
 
 	nvme_tcp_queue_request(req, bd->last);
@@ -3492,10 +3546,13 @@ static int nvme_tcp_poll(struct blk_mq_hw_ctx *hctx, struct io_comp_batch *iob)
 	set_bit(NVME_TCP_Q_POLLING, &queue->flags);
 	if (sk_can_busy_loop(sk) && skb_queue_empty_lockless(&sk->sk_receive_queue))
 		sk_busy_loop(sk, true);
-	ret = nvme_tcp_try_recv(queue);
+	if (mutex_trylock(&queue->send_mutex)) {
+		ret = nvme_tcp_try_recv(queue);
+		if (ret >= 0)
+			ret = queue->nr_cqe;
+		mutex_unlock(&queue->send_mutex);
+	}
 	clear_bit(NVME_TCP_Q_POLLING, &queue->flags);
-	if (ret >= 0)
-		ret = queue->nr_cqe;
 out_unlock:
 	mutex_unlock(&queue->queue_lock);
 	return ret;
