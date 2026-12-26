@@ -30,6 +30,26 @@ void nvmet_file_ns_disable(struct nvmet_ns *ns)
 	}
 }
 
+/*
+ * Direct I/O hands the pages of a command to the file system, so the memory
+ * alignment it needs for direct I/O applies to them.  For a file system that
+ * doesn't report it, use the one of its block device, if it has one.
+ */
+static unsigned int nvmet_file_dma_alignment(struct nvmet_ns *ns)
+{
+	struct block_device *sb_bdev = ns->file->f_mapping->host->i_sb->s_bdev;
+	struct kstat st;
+
+	if (ns->buffered_io)
+		return 0;
+	if (!vfs_getattr(&ns->file->f_path, &st, STATX_DIOALIGN, 0) &&
+	    (st.result_mask & STATX_DIOALIGN) && st.dio_mem_align)
+		return min(st.dio_mem_align - 1, PAGE_SIZE - 1);
+	if (sb_bdev)
+		return bdev_dma_alignment(sb_bdev);
+	return 0;
+}
+
 int nvmet_file_ns_enable(struct nvmet_ns *ns)
 {
 	int flags = O_RDWR | O_LARGEFILE;
@@ -68,6 +88,7 @@ int nvmet_file_ns_enable(struct nvmet_ns *ns)
 		goto err;
 	}
 
+	ns->dma_alignment = nvmet_file_dma_alignment(ns);
 	return ret;
 err:
 	fput(ns->file);
