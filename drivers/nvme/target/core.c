@@ -1319,6 +1319,11 @@ static u16 nvmet_parse_io_cmd(struct nvmet_req *req)
 	ret = nvmet_req_find_ns(req);
 	if (unlikely(ret))
 		return ret;
+	if (unlikely(cmd->common.opcode == nvme_cmd_dsm &&
+		     le32_to_cpu(cmd->dsm.nr) >= NVME_DSM_MAX_RANGES)) {
+		req->error_loc = offsetof(struct nvme_dsm_cmd, nr);
+		return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+	}
 
 	ret = nvmet_check_ana_state(req->port, req->ns);
 	if (unlikely(ret)) {
