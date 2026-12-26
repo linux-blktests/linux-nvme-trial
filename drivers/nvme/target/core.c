@@ -1808,6 +1808,7 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 {
 	struct nvmet_subsys *subsys;
 	struct nvmet_ctrl *ctrl;
+	char subsysnqn[NVMF_NQN_FIELD_LEN];
 	u32 kato = args->kato;
 	u8 dhchap_status;
 	int ret;
@@ -1926,6 +1927,7 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 	list_add_tail(&ctrl->subsys_entry, &subsys->ctrls);
 	nvmet_setup_p2p_ns_map(ctrl, args->p2p_client);
 	nvmet_debugfs_ctrl_setup(ctrl);
+	strscpy(subsysnqn, subsys->subsysnqn, sizeof(subsysnqn));
 	mutex_unlock(&subsys->lock);
 	up_read(&nvmet_config_sem);
 
@@ -1948,7 +1950,7 @@ struct nvmet_ctrl *nvmet_alloc_ctrl(struct nvmet_alloc_ctrl_args *args)
 
 	pr_info("Created %s controller %d for subsystem %s for NQN %s%s%s%s.\n",
 		nvmet_is_disc_subsys(ctrl->subsys) ? "discovery" : "nvm",
-		ctrl->cntlid, ctrl->subsys->subsysnqn, ctrl->hostnqn,
+		ctrl->cntlid, subsysnqn, ctrl->hostnqn,
 		ctrl->pi_support ? " T10-PI is enabled" : "",
 		nvmet_has_auth(ctrl, args->sq) ? " with DH-HMAC-CHAP" : "",
 		nvmet_queue_tls_keyid(args->sq) ? ", TLS" : "");
