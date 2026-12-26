@@ -1623,6 +1623,11 @@ void nvmet_execute_async_event(struct nvmet_req *req)
 		return;
 
 	mutex_lock(&ctrl->lock);
+	if (percpu_ref_is_dying(&req->sq->ref)) {
+		mutex_unlock(&ctrl->lock);
+		nvmet_req_complete(req, NVME_SC_INTERNAL | NVME_STATUS_DNR);
+		return;
+	}
 	if (ctrl->nr_async_event_cmds >= NVMET_ASYNC_EVENTS) {
 		mutex_unlock(&ctrl->lock);
 		nvmet_req_complete(req, NVME_SC_ASYNC_LIMIT | NVME_STATUS_DNR);
