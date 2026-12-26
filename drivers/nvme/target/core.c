@@ -1158,13 +1158,14 @@ void nvmet_sq_kill(struct nvmet_sq *sq)
 {
 	struct nvmet_ctrl *ctrl = sq->ctrl;
 
+	percpu_ref_kill_and_confirm(&sq->ref, nvmet_confirm_sq);
+
 	/*
 	 * If this is the admin queue, complete all AERs so that our
 	 * queue doesn't have outstanding requests on it.
 	 */
 	if (ctrl && ctrl->sqs && ctrl->sqs[0] == sq)
 		nvmet_async_events_failall(ctrl);
-	percpu_ref_kill_and_confirm(&sq->ref, nvmet_confirm_sq);
 }
 EXPORT_SYMBOL_GPL(nvmet_sq_kill);
 
