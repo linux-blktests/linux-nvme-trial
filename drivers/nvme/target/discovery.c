@@ -316,7 +316,9 @@ static void nvmet_execute_disc_identify(struct nvmet_req *req)
 
 	id->oaes = cpu_to_le32(NVMET_DISC_AEN_CFG_OPTIONAL);
 
+	mutex_lock(&ctrl->subsys->lock);
 	strscpy(id->subnqn, ctrl->subsys->subsysnqn, sizeof(id->subnqn));
+	mutex_unlock(&ctrl->subsys->lock);
 
 	status = nvmet_copy_to_sgl(req, 0, id, sizeof(*id));
 
