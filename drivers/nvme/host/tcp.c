@@ -193,6 +193,12 @@ struct nvme_tcp_queue_setup_ctx {
 	int			*err;
 };
 
+enum nvme_tcp_aer_state {
+	NVME_TCP_AER_IDLE = 0,
+	NVME_TCP_AER_SENDING,
+	NVME_TCP_AER_SENT,
+};
+
 struct nvme_tcp_ctrl {
 	/* read only in the hot path */
 	struct nvme_tcp_queue	*queues;
@@ -209,6 +215,7 @@ struct nvme_tcp_ctrl {
 	struct work_struct	err_work;
 	struct delayed_work	connect_work;
 	struct nvme_tcp_request async_req;
+	atomic_t		async_req_state;
 	u32			io_queues[HCTX_MAX_TYPES];
 	unsigned int		nr_allocated_queues;
 	struct net		*net;
@@ -794,11 +801,20 @@ static int nvme_tcp_handle_comp(struct nvme_tcp_queue *queue,
 	 * for them but rather special case them here.
 	 */
 	if (unlikely(nvme_is_aen_req(nvme_tcp_queue_id(queue),
-				     cqe->command_id)))
+				     cqe->command_id))) {
+		if (atomic_cmpxchg(&queue->ctrl->async_req_state,
+				   NVME_TCP_AER_SENT,
+				   NVME_TCP_AER_IDLE) != NVME_TCP_AER_SENT) {
+			dev_err(queue->ctrl->ctrl.device,
+				"queue %d: unexpected async event completion\n",
+				nvme_tcp_queue_id(queue));
+			return -EPROTO;
+		}
 		nvme_complete_async_event(&queue->ctrl->ctrl, cqe->status,
-				&cqe->result);
-	else
+					  &cqe->result);
+	} else {
 		ret = nvme_tcp_process_nvme_cqe(queue, cqe);
+	}
 
 	return ret;
 }
@@ -1246,6 +1262,8 @@ static void nvme_tcp_fail_request(struct nvme_tcp_request *req)
 	if (nvme_tcp_async_req(req)) {
 		union nvme_result res = {};
 
+		atomic_set_release(&req->queue->ctrl->async_req_state,
+				   NVME_TCP_AER_IDLE);
 		nvme_complete_async_event(&req->queue->ctrl->ctrl,
 				cpu_to_le16(NVME_SC_HOST_PATH_ERROR), &res);
 	} else {
@@ -1330,6 +1348,7 @@ static int nvme_tcp_try_send_cmd_pdu(struct nvme_tcp_request *req)
 	struct bio_vec bvec;
 	struct msghdr msg = { .msg_flags = MSG_DONTWAIT | MSG_SPLICE_PAGES, };
 	bool inline_data = nvme_tcp_has_inline_data(req);
+	bool is_async = nvme_tcp_async_req(req);
 	u8 hdgst = nvme_tcp_hdgst_len(queue);
 	int len = sizeof(*pdu) + hdgst - req->offset;
 	int ret;
@@ -1363,6 +1382,9 @@ static int nvme_tcp_try_send_cmd_pdu(struct nvme_tcp_request *req)
 				queue->snd_crc = NVME_TCP_CRC_SEED;
 		} else {
 			nvme_tcp_done_send_req(queue);
+			if (unlikely(is_async))
+				atomic_set_release(&queue->ctrl->async_req_state,
+						   NVME_TCP_AER_SENT);
 		}
 		return 1;
 	}
@@ -1451,8 +1473,8 @@ static int nvme_tcp_try_send(struct nvme_tcp_queue *queue)
 	if (unlikely(!queue->wr_enabled)) {
 		/* recovery can't start while connecting, so try again */
 		nvme_tcp_error_recovery(&queue->ctrl->ctrl);
-		nvme_tcp_fail_request(req);
 		nvme_tcp_done_send_req(queue);
+		nvme_tcp_fail_request(req);
 		return -EPIPE;
 	}
 
@@ -1495,8 +1517,8 @@ done:
 			WRITE_ONCE(queue->wr_enabled, false);
 			nvme_tcp_error_recovery(&queue->ctrl->ctrl);
 		}
-		nvme_tcp_fail_request(queue->request);
 		nvme_tcp_done_send_req(queue);
+		nvme_tcp_fail_request(req);
 	}
 out:
 	memalloc_noreclaim_restore(noreclaim_flag);
@@ -1623,6 +1645,7 @@ static int nvme_tcp_alloc_async_req(struct nvme_tcp_ctrl *ctrl)
 		return -ENOMEM;
 
 	async->queue = &ctrl->queues[0];
+	atomic_set(&ctrl->async_req_state, NVME_TCP_AER_IDLE);
 	return 0;
 }
 
@@ -2602,8 +2625,10 @@ static int nvme_tcp_start_queue(struct nvme_ctrl *nctrl, int idx)
 		/* expose io_cpu only once the driver has selected it */
 		nvme_tcp_add_queue_sysfs(queue);
 		ret = nvmf_connect_io_queue(nctrl, idx);
-	} else
+	} else {
+		atomic_set(&ctrl->async_req_state, NVME_TCP_AER_IDLE);
 		ret = nvmf_connect_admin_queue(nctrl);
+	}
 
 	if (!ret) {
 		set_bit(NVME_TCP_Q_LIVE, &queue->flags);
@@ -3246,6 +3271,10 @@ static void nvme_tcp_submit_async_event(struct nvme_ctrl *arg)
 	struct nvme_tcp_cmd_pdu *pdu = ctrl->async_req.pdu;
 	struct nvme_command *cmd = &pdu->cmd;
 	u8 hdgst = nvme_tcp_hdgst_len(queue);
+
+	if (atomic_cmpxchg(&ctrl->async_req_state, NVME_TCP_AER_IDLE,
+			   NVME_TCP_AER_SENDING) != NVME_TCP_AER_IDLE)
+		return;
 
 	memset(pdu, 0, sizeof(*pdu));
 	pdu->hdr.type = nvme_tcp_cmd;
