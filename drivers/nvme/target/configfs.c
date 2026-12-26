@@ -1630,8 +1630,13 @@ static ssize_t nvmet_subsys_attr_model_show(struct config_item *item,
 					    char *page)
 {
 	struct nvmet_subsys *subsys = to_subsys(item);
+	ssize_t ret;
 
-	return snprintf(page, PAGE_SIZE, "%s\n", subsys->model_number);
+	mutex_lock(&subsys->lock);
+	ret = snprintf(page, PAGE_SIZE, "%s\n", subsys->model_number);
+	mutex_unlock(&subsys->lock);
+
+	return ret;
 }
 
 static ssize_t nvmet_subsys_attr_model_store_locked(struct nvmet_subsys *subsys,
@@ -1737,8 +1742,13 @@ static ssize_t nvmet_subsys_attr_firmware_show(struct config_item *item,
 					    char *page)
 {
 	struct nvmet_subsys *subsys = to_subsys(item);
+	ssize_t ret;
 
-	return sysfs_emit(page, "%s\n", subsys->firmware_rev);
+	mutex_lock(&subsys->lock);
+	ret = sysfs_emit(page, "%s\n", subsys->firmware_rev);
+	mutex_unlock(&subsys->lock);
+
+	return ret;
 }
 
 static ssize_t nvmet_subsys_attr_firmware_store_locked(struct nvmet_subsys *subsys,
