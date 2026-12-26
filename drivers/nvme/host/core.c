@@ -4908,6 +4908,84 @@ static void nvme_aen_uevent(struct nvme_ctrl *ctrl)
 	kfree(envp[0]);
 }
 
+static void nvme_get_sanitize_log(struct nvme_ctrl *ctrl, u32 nsid)
+{
+	struct nvme_sanitize_log_page *log;
+	u16 sstat;
+	u8 ssi;
+
+	log = kzalloc_obj(*log);
+	if (!log)
+		return;
+
+	/* Read with RAE cleared to clear the sanitize asynchronous event. */
+	if (nvme_get_log(ctrl, nsid, NVME_LOG_SANITIZE, 0, NVME_CSI_NVM,
+			 log, sizeof(*log), 0)) {
+		dev_warn(ctrl->device, "Get SANITIZE STATUS log error\n");
+		goto out_free_log;
+	}
+
+	sstat = le16_to_cpu(log->sstat);
+	ssi = log->ssi;
+	switch (sstat & NVME_SANITIZE_SSTAT_SOS_MASK) {
+	case NVME_SANITIZE_SSTAT_SOS_SANITIZED:
+		dev_info(ctrl->device,
+			 "Sanitize operation completed successfully (NSID %#x)\n",
+			 nsid);
+		break;
+	case NVME_SANITIZE_SSTAT_SOS_UNEXPECTED_DEALLOC:
+		dev_warn(ctrl->device,
+			 "Sanitize operation completed with unexpected deallocation (NSID %#x)\n",
+			 nsid);
+		break;
+	case NVME_SANITIZE_SSTAT_SOS_FAILED:
+		dev_warn(ctrl->device,
+			 "Sanitize operation failed (NSID %#x, state %#x)\n",
+			 nsid, ssi >> NVME_SANITIZE_SSI_FAILS_SHIFT);
+		break;
+	case NVME_SANITIZE_SSTAT_SOS_SANITIZING:
+		if ((ssi & NVME_SANITIZE_SSI_SANS_MASK) ==
+		    NVME_SANITIZE_SSI_SANS_MEDIA_VERIFICATION)
+			dev_info(ctrl->device,
+				 "Sanitize operation entered media verification state (NSID %#x)\n",
+				 nsid);
+		else
+			dev_info(ctrl->device,
+				 "Sanitize operation in progress (NSID %#x, state %#x)\n",
+				 nsid, ssi & NVME_SANITIZE_SSI_SANS_MASK);
+		break;
+	default:
+		dev_info(ctrl->device,
+			 "Sanitize status %#x, state information %#x (NSID %#x)\n",
+			 sstat, ssi, nsid);
+		break;
+	}
+
+out_free_log:
+	kfree(log);
+}
+
+static void nvme_sanitize_work(struct work_struct *work)
+{
+	struct nvme_ctrl *ctrl =
+		container_of(work, struct nvme_ctrl, sanitize_work);
+	unsigned long flags;
+	u32 nsid;
+	bool live;
+
+	spin_lock_irqsave(&ctrl->lock, flags);
+	if (!test_and_clear_bit(NVME_EVENT_SANITIZE, &ctrl->events)) {
+		spin_unlock_irqrestore(&ctrl->lock, flags);
+		return;
+	}
+	nsid = READ_ONCE(ctrl->sanitize_nsid);
+	live = nvme_ctrl_state(ctrl) == NVME_CTRL_LIVE;
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+
+	if (live)
+		nvme_get_sanitize_log(ctrl, nsid);
+}
+
 static void nvme_async_event_work(struct work_struct *work)
 {
 	struct nvme_ctrl *ctrl =
@@ -5064,6 +5142,7 @@ void nvme_complete_async_event(struct nvme_ctrl *ctrl, __le16 status,
 	u32 aer_type = nvme_aer_type(result);
 	u32 aer_subtype = nvme_aer_subtype(result);
 	bool requeue = true;
+	unsigned long flags;
 
 	if (le16_to_cpu(status) >> 1 != NVME_SC_SUCCESS)
 		return;
@@ -5091,6 +5170,20 @@ void nvme_complete_async_event(struct nvme_ctrl *ctrl, __le16 status,
 			nvme_hwmon_smart_event(ctrl, aer_subtype);
 		break;
 	case NVME_AER_CSS:
+		ctrl->aen_result = result;
+		if (aer_subtype == NVME_AER_CSS_NVM_SANITIZE_COMPLETED ||
+		    aer_subtype == NVME_AER_CSS_NVM_UNEXPECTED_SANITIZE_DEALLOC ||
+		    aer_subtype == NVME_AER_CSS_NVM_SANITIZE_MEDIA_VERIFICATION) {
+			spin_lock_irqsave(&ctrl->lock, flags);
+			if (nvme_ctrl_state(ctrl) == NVME_CTRL_LIVE) {
+				WRITE_ONCE(ctrl->sanitize_nsid,
+					   le64_to_cpu(res->u64) >> 32);
+				set_bit(NVME_EVENT_SANITIZE, &ctrl->events);
+				queue_work(nvme_wq, &ctrl->sanitize_work);
+			}
+			spin_unlock_irqrestore(&ctrl->lock, flags);
+		}
+		break;
 	case NVME_AER_VS:
 		ctrl->aen_result = result;
 		break;
@@ -5237,6 +5330,7 @@ void nvme_stop_ctrl(struct nvme_ctrl *ctrl)
 	nvme_auth_stop(ctrl);
 	nvme_stop_failfast_work(ctrl);
 	flush_work(&ctrl->async_event_work);
+	cancel_work_sync(&ctrl->sanitize_work);
 	cancel_work_sync(&ctrl->fw_act_work);
 	if (ctrl->ops->stop_ctrl)
 		ctrl->ops->stop_ctrl(ctrl);
@@ -5360,6 +5454,7 @@ int nvme_init_ctrl(struct nvme_ctrl *ctrl, struct device *dev,
 	INIT_WORK(&ctrl->scan_work, nvme_scan_work);
 	INIT_WORK(&ctrl->async_event_work, nvme_async_event_work);
 	INIT_WORK(&ctrl->fw_act_work, nvme_fw_act_work);
+	INIT_WORK(&ctrl->sanitize_work, nvme_sanitize_work);
 	INIT_WORK(&ctrl->delete_work, nvme_delete_ctrl_work);
 	init_waitqueue_head(&ctrl->state_wq);
 
