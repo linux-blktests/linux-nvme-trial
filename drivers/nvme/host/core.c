@@ -4894,18 +4894,26 @@ static void nvme_change_uevent(struct nvme_ctrl *ctrl, char *envdata)
 
 static void nvme_aen_uevent(struct nvme_ctrl *ctrl)
 {
-	char *envp[2] = { NULL, NULL };
-	u32 aen_result = ctrl->aen_result;
+	char aen[32];
+	char aen_dw1[32];
+	char *envp[3] = { aen, aen_dw1, NULL };
+	unsigned long flags;
+	u32 result;
+	u32 dw1;
 
+	spin_lock_irqsave(&ctrl->lock, flags);
+	result = ctrl->aen_result;
+	dw1 = ctrl->aen_dw1;
 	ctrl->aen_result = 0;
-	if (!aen_result)
+	ctrl->aen_dw1 = 0;
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+
+	if (!result)
 		return;
 
-	envp[0] = kasprintf(GFP_KERNEL, "NVME_AEN=%#08x", aen_result);
-	if (!envp[0])
-		return;
+	snprintf(aen, sizeof(aen), "NVME_AEN=%#08x", result);
+	snprintf(aen_dw1, sizeof(aen_dw1), "NVME_AEN_DW1=%#010x", dw1);
 	kobject_uevent_env(&ctrl->device->kobj, KOBJ_CHANGE, envp);
-	kfree(envp[0]);
 }
 
 static void nvme_async_event_work(struct work_struct *work)
@@ -5013,6 +5021,16 @@ static u32 nvme_aer_subtype(u32 result)
 	return (result & 0xff00) >> 8;
 }
 
+static void nvme_set_aen_result(struct nvme_ctrl *ctrl, u32 result, u32 dw1)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrl->lock, flags);
+	ctrl->aen_result = result;
+	ctrl->aen_dw1 = dw1;
+	spin_unlock_irqrestore(&ctrl->lock, flags);
+}
+
 static bool nvme_handle_aen_notice(struct nvme_ctrl *ctrl, u32 result)
 {
 	u32 aer_notice_type = nvme_aer_subtype(result);
@@ -5042,7 +5060,7 @@ static bool nvme_handle_aen_notice(struct nvme_ctrl *ctrl, u32 result)
 		break;
 #endif
 	case NVME_AER_NOTICE_DISC_CHANGED:
-		ctrl->aen_result = result;
+		nvme_set_aen_result(ctrl, result, 0);
 		break;
 	default:
 		dev_warn(ctrl->device, "async event result %08x\n", result);
@@ -5061,6 +5079,7 @@ void nvme_complete_async_event(struct nvme_ctrl *ctrl, __le16 status,
 		volatile union nvme_result *res)
 {
 	u32 result = le32_to_cpu(res->u32);
+	u32 dw1 = le64_to_cpu(res->u64) >> 32;
 	u32 aer_type = nvme_aer_type(result);
 	u32 aer_subtype = nvme_aer_subtype(result);
 	bool requeue = true;
@@ -5082,17 +5101,24 @@ void nvme_complete_async_event(struct nvme_ctrl *ctrl, __le16 status,
 			nvme_handle_aer_persistent_error(ctrl);
 			return;
 		}
-		ctrl->aen_result = result;
+		nvme_set_aen_result(ctrl, result, 0);
 		break;
 	case NVME_AER_SMART:
-		ctrl->aen_result = result;
+		nvme_set_aen_result(ctrl, result, 0);
 		if (nvme_hwmon_present(ctrl) &&
 		    nvme_ctrl_state(ctrl) == NVME_CTRL_LIVE)
 			nvme_hwmon_smart_event(ctrl, aer_subtype);
 		break;
 	case NVME_AER_CSS:
+		if (aer_subtype == NVME_AER_CSS_NVM_SANITIZE_COMPLETED ||
+		    aer_subtype == NVME_AER_CSS_NVM_UNEXPECTED_SANITIZE_DEALLOC ||
+		    aer_subtype == NVME_AER_CSS_NVM_SANITIZE_MEDIA_VERIFICATION)
+			nvme_set_aen_result(ctrl, result, dw1);
+		else
+			nvme_set_aen_result(ctrl, result, 0);
+		break;
 	case NVME_AER_VS:
-		ctrl->aen_result = result;
+		nvme_set_aen_result(ctrl, result, dw1);
 		break;
 	default:
 		break;
