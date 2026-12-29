@@ -299,6 +299,7 @@ struct nvmet_ctrl {
 	unsigned long		aen_masked;
 	struct nvmet_req	*async_event_cmds[NVMET_ASYNC_EVENTS];
 	unsigned int		nr_async_event_cmds;
+	bool			async_event_stopped;
 	struct list_head	async_events;
 	struct work_struct	async_event_work;
 

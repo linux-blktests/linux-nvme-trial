@@ -142,6 +142,8 @@ static void nvmet_async_events_failall(struct nvmet_ctrl *ctrl)
 	struct nvmet_req *req;
 
 	mutex_lock(&ctrl->lock);
+	/* From now on, nvmet_execute_async_event() fails new AERs itself. */
+	ctrl->async_event_stopped = true;
 	while (ctrl->nr_async_event_cmds) {
 		req = ctrl->async_event_cmds[--ctrl->nr_async_event_cmds];
 		mutex_unlock(&ctrl->lock);
@@ -1132,6 +1134,13 @@ u16 nvmet_sq_create(struct nvmet_ctrl *ctrl, struct nvmet_sq *sq,
 	if (ret) {
 		status = NVME_SC_INTERNAL | NVME_STATUS_DNR;
 		goto ctrl_put;
+	}
+
+	/* The admin queue can be created again on the same controller. */
+	if (!sqid) {
+		mutex_lock(&ctrl->lock);
+		ctrl->async_event_stopped = false;
+		mutex_unlock(&ctrl->lock);
 	}
 
 	nvmet_sq_setup(ctrl, sq, sqid, size);
