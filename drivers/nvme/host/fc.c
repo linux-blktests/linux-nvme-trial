@@ -2037,10 +2037,15 @@ nvme_fc_fcpio_done(struct nvmefc_fcp_req *req)
 
 done:
 	if (op->flags & FCOP_FLAGS_AEN) {
+		/*
+		 * The op can be submitted again as soon as the core has the
+		 * event, and a teardown that waited for the op releases it as
+		 * soon as __nvme_fc_fcpop_chk_teardowns() has run. Mark the
+		 * op idle before both and do not touch it afterwards.
+		 */
+		atomic_set(&op->state, FCPOP_STATE_IDLE);
 		nvme_complete_async_event(&queue->ctrl->ctrl, status, &result);
 		__nvme_fc_fcpop_chk_teardowns(ctrl, op, opstate);
-		atomic_set(&op->state, FCPOP_STATE_IDLE);
-		op->flags = FCOP_FLAGS_AEN;	/* clear other flags */
 		nvme_fc_ctrl_put(ctrl);
 		goto check_error;
 	}
