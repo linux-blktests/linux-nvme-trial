@@ -206,6 +206,10 @@ static bool nvmet_file_execute_io(struct nvmet_req *req, int ki_flags)
 
 	ret = nvmet_file_submit_bvec(req, pos, bv_cnt, total_len, ki_flags);
 
+	/* Only a part was done without waiting. Retry the whole request. */
+	if ((ki_flags & IOCB_NOWAIT) && ret >= 0 && ret != total_len)
+		return false;
+
 	switch (ret) {
 	case -EIOCBQUEUED:
 		return true;
