@@ -1438,7 +1438,8 @@ static blk_status_t nvme_pci_setup_data_simple(struct request *req,
 	bool prp_possible = prp1_offset + bv.bv_len <= NVME_CTRL_PAGE_SIZE * 2;
 	dma_addr_t dma_addr;
 
-	if (!use_sgl && !prp_possible)
+	if (!prp_possible && use_sgl != SGL_FORCED &&
+	    (use_sgl == SGL_UNSUPPORTED || !sgl_threshold))
 		return BLK_STS_AGAIN;
 	if (is_pci_p2pdma_page(bv.bv_page))
 		return BLK_STS_AGAIN;
