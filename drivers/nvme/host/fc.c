@@ -1662,6 +1662,9 @@ restart:
 		goto restart;
 	}
 	spin_unlock_irqrestore(&rport->lock, flags);
+
+	/* pairs with the nvme_fc_rport_get() in nvme_fc_rcv_ls_req() */
+	nvme_fc_rport_put(rport);
 }
 
 static
@@ -1764,10 +1767,17 @@ nvme_fc_rcv_ls_req(struct nvme_fc_remote_port *portptr,
 		ret = -ENOTCONN;
 		goto out_unmap;
 	}
+	/*
+	 * The work item needs a reference of its own: it uses the remote
+	 * port after it has released the last LS request, and it can
+	 * release this one as soon as rport->lock is dropped.
+	 */
+	nvme_fc_rport_get(rport);
 	list_add_tail(&lsop->lsrcv_list, &rport->ls_rcv_list);
 	spin_unlock_irqrestore(&rport->lock, flags);
 
-	schedule_work(&rport->lsrcv_work);
+	if (!schedule_work(&rport->lsrcv_work))
+		nvme_fc_rport_put(rport);
 
 	return 0;
 
