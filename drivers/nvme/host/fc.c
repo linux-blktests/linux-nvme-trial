@@ -1535,6 +1535,16 @@ nvme_fc_ls_disconnect_assoc(struct nvmefc_ls_rcv_op *lsop)
 
 	ret = nvmefc_vldt_lsreq_discon_assoc(lsop->rqstdatalen, rqst);
 	if (!ret) {
+		/*
+		 * Format the accept before the request is matched to a
+		 * controller, which can send the response and release the
+		 * request as soon as it has it.
+		 */
+		lsop->lsrsp->rsplen = sizeof(*acc);
+		nvme_fc_format_rsp_hdr(acc, FCNVME_LS_ACC,
+				       fcnvme_lsdesc_len(sizeof(*acc)),
+				       FCNVME_LS_DISCONNECT_ASSOC);
+
 		/* match an active association */
 		ctrl = nvme_fc_match_disconn_ls(rport, lsop);
 		if (!ctrl)
@@ -1553,15 +1563,6 @@ nvme_fc_ls_disconnect_assoc(struct nvmefc_ls_rcv_op *lsop)
 					FCNVME_RJT_EXP_NONE, 0);
 		return true;
 	}
-
-	/* format an ACCept response */
-
-	lsop->lsrsp->rsplen = sizeof(*acc);
-
-	nvme_fc_format_rsp_hdr(acc, FCNVME_LS_ACC,
-			fcnvme_lsdesc_len(
-				sizeof(struct fcnvme_ls_disconnect_assoc_acc)),
-			FCNVME_LS_DISCONNECT_ASSOC);
 
 	/*
 	 * the transmit of the response will occur after the exchanges
