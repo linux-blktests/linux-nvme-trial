@@ -1589,13 +1589,6 @@ nvme_fc_handle_ls_rqst(struct nvmefc_ls_rcv_op *lsop)
 	struct fcnvme_ls_rqst_w0 *w0 = &lsop->rqstbuf->w0;
 	bool ret = true;
 
-	lsop->lsrsp->nvme_fc_private = lsop;
-	lsop->lsrsp->rspbuf = lsop->rspbuf;
-	lsop->lsrsp->rspdma = lsop->rspdma;
-	lsop->lsrsp->done = nvme_fc_xmt_ls_rsp_done;
-	/* Be preventative. handlers will later set to valid length */
-	lsop->lsrsp->rsplen = 0;
-
 	/*
 	 * handlers:
 	 *   parse request input, execute the request, and format the
@@ -1757,6 +1750,13 @@ nvme_fc_rcv_ls_req(struct nvme_fc_remote_port *portptr,
 
 	lsop->rport = rport;
 	lsop->lsrsp = lsrsp;
+
+	lsrsp->nvme_fc_private = lsop;
+	lsrsp->rspbuf = lsop->rspbuf;
+	lsrsp->rspdma = lsop->rspdma;
+	lsrsp->done = nvme_fc_xmt_ls_rsp_done;
+	/* Be preventative. handlers will later set to valid length */
+	lsrsp->rsplen = 0;
 
 	memcpy(lsop->rqstbuf, lsreqbuf, lsreqbuf_len);
 	lsop->rqstdatalen = lsreqbuf_len;
