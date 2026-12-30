@@ -1506,7 +1506,7 @@ nvme_fc_match_disconn_ls(struct nvme_fc_rport *rport,
 		/* overwrite good response with bogus failure */
 		oldls->lsrsp->rsplen = nvme_fc_format_rjt(oldls->rspbuf,
 						sizeof(*oldls->rspbuf),
-						rqst->w0.ls_cmd,
+						oldls->rqstbuf->w0.ls_cmd,
 						FCNVME_RJT_RC_UNAB,
 						FCNVME_RJT_EXP_NONE, 0);
 		nvme_fc_xmt_ls_rsp(oldls);
