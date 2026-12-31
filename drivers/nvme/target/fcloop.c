@@ -1535,6 +1535,7 @@ fcloop_delete_remote_port(struct device *dev, struct device_attribute *attr,
 		goto out_nport_put;
 	}
 
+	flush_workqueue(nvmet_wq);
 	ret = __remoteport_unreg(nport, rport);
 
 out_nport_put:
@@ -1807,6 +1808,7 @@ static void __exit fcloop_exit(void)
 
 	device_destroy(&fcloop_class, MKDEV(0, 0));
 	class_unregister(&fcloop_class);
+	flush_workqueue(nvmet_wq);
 	kmem_cache_destroy(lsreq_cache);
 }
 
