@@ -1363,10 +1363,14 @@ err_free:
 static blk_status_t nvme_rq_setup_dmabuf(struct request *req,
 		struct nvme_queue *nvmeq, enum nvme_use_sgl use_sgl)
 {
+	unsigned int threshold = READ_ONCE(sgl_threshold);
 	unsigned int entries;
 	size_t avg_seg;
 
-	if (use_sgl == SGL_UNSUPPORTED)
+	/* The average segment size cannot exceed the payload size. */
+	if (use_sgl == SGL_UNSUPPORTED ||
+	    (use_sgl == SGL_SUPPORTED &&
+	     (!threshold || blk_rq_payload_bytes(req) < threshold)))
 		return nvme_rq_setup_dmabuf_map(req, nvmeq);
 
 	entries = nvme_pci_dmabuf_sgl_nents(req);
@@ -1376,7 +1380,7 @@ static blk_status_t nvme_rq_setup_dmabuf(struct request *req,
 
 	avg_seg = entries ?
 		DIV_ROUND_UP(blk_rq_payload_bytes(req), entries) : 0;
-	if (sgl_threshold && avg_seg >= sgl_threshold)
+	if (avg_seg >= threshold)
 		return nvme_rq_setup_dmabuf_sgl(req, nvmeq, entries);
 
 	return nvme_rq_setup_dmabuf_map(req, nvmeq);
