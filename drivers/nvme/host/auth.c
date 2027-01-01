@@ -59,9 +59,12 @@ static int nvme_auth_submit(struct nvme_ctrl *ctrl, int qid,
 			    void *data, size_t data_len, bool auth_send)
 {
 	struct nvme_command cmd = {};
-	nvme_submit_flags_t flags = NVME_SUBMIT_RETRY;
+	nvme_submit_flags_t flags = 0;
 	struct request_queue *q = ctrl->fabrics_q;
 	int ret;
+
+	if (nvme_ctrl_state(ctrl) == NVME_CTRL_CONNECTING)
+		flags |= NVME_SUBMIT_RETRY;
 
 	if (qid != 0) {
 		flags |= NVME_SUBMIT_NOWAIT | NVME_SUBMIT_RESERVED;
