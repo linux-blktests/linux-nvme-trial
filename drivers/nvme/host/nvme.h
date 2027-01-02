@@ -367,6 +367,7 @@ enum nvme_ctrl_flags {
 enum nvme_events {
 	NVME_EVENT_NS_CHANGED,
 	NVME_EVENT_SMART_TEMP,
+	NVME_EVENT_SANITIZE,
 };
 
 /*
@@ -462,6 +463,7 @@ struct nvme_ctrl {
 	u16 cctemp;
 	u32 oaes;
 	u32 aen_result;
+	u32 sanitize_nsid;
 	u32 ctratt;
 	unsigned int shutdown_timeout;
 	unsigned int kato;
@@ -476,6 +478,7 @@ struct nvme_ctrl {
 	struct nvme_command ka_cmd;
 	unsigned long ka_last_check_time;
 	struct work_struct fw_act_work;
+	struct work_struct sanitize_work;
 	unsigned long events;
 	atomic_long_t errors;
 	atomic_long_t nr_reset;
