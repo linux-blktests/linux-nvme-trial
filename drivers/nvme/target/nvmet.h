@@ -506,6 +506,7 @@ struct nvmet_req {
 			struct request		*rq;
 			struct work_struct      work;
 			bool			use_workqueue;
+			bool			use_sgl;
 		} p;
 #ifdef CONFIG_BLK_DEV_ZONED
 		struct {
