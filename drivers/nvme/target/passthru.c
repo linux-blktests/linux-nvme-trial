@@ -325,6 +325,7 @@ static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 	struct request_queue *q = ctrl->admin_q;
 	struct nvme_ns *ns = NULL;
 	struct request *rq = NULL;
+	struct nvme_command *cmd;
 	unsigned int timeout;
 	u32 effects;
 	u16 status;
@@ -352,6 +353,10 @@ static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 		goto out_put_ns;
 	}
 	nvme_init_request(rq, req->cmd);
+	cmd = nvme_req(rq)->cmd;
+	cmd->common.metadata = 0;
+	cmd->common.dptr.prp1 = 0;
+	cmd->common.dptr.prp2 = 0;
 
 	if (timeout)
 		rq->timeout = timeout;
