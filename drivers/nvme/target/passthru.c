@@ -318,6 +318,85 @@ out_bio_put:
 	return ret;
 }
 
+static u16 nvmet_passthru_len_error(struct nvmet_req *req)
+{
+	req->error_loc = offsetof(struct nvme_common_command, dptr);
+	if (req->cmd->common.flags & NVME_CMD_SGL_ALL)
+		return NVME_SC_SGL_INVALID_DATA | NVME_STATUS_DNR;
+	return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+}
+
+static u16 nvmet_passthru_check_len(struct nvmet_req *req, u64 len)
+{
+	if (unlikely(len != req->transfer_len))
+		return nvmet_passthru_len_error(req);
+	return NVME_SC_SUCCESS;
+}
+
+static u16 nvmet_passthru_check_rw(struct nvmet_req *req, struct nvme_ns *ns)
+{
+	struct nvme_ns_head *head = ns->head;
+	u64 nlb = (u64)le16_to_cpu(req->cmd->rw.length) + 1;
+	u16 control = le16_to_cpu(req->cmd->rw.control);
+	u64 len = nlb << head->lba_shift;
+
+	if ((control & NVME_RW_PRINFO_PRACT) && nvme_ns_has_pi(head))
+		return nvmet_passthru_check_len(req, len);
+
+	if (head->features & NVME_NS_EXT_LBAS)
+		return nvmet_passthru_check_len(req, len + nlb * head->ms);
+
+	return nvmet_passthru_check_len(req, len);
+}
+
+static u16 nvmet_passthru_check_io(struct nvmet_req *req, struct nvme_ns *ns)
+{
+	struct nvme_command *cmd = req->cmd;
+	u64 len;
+
+	switch (cmd->common.opcode) {
+	case nvme_cmd_read:
+	case nvme_cmd_write:
+	case nvme_cmd_compare:
+	case nvme_cmd_zone_append:
+		if (!ns->head->lba_shift)
+			return NVME_SC_SUCCESS;
+		return nvmet_passthru_check_rw(req, ns);
+	case nvme_cmd_dsm:
+		len = ((u64)le32_to_cpu(cmd->dsm.nr) + 1) *
+			sizeof(struct nvme_dsm_range);
+		if (unlikely(len > req->transfer_len))
+			return nvmet_passthru_len_error(req);
+		return NVME_SC_SUCCESS;
+	case nvme_cmd_zone_mgmt_recv:
+		len = ((u64)le32_to_cpu(cmd->zmr.numd) + 1) << 2;
+		return nvmet_passthru_check_len(req, len);
+	case nvme_cmd_io_mgmt_recv:
+		len = ((u64)le32_to_cpu(cmd->imr.numd) + 1) << 2;
+		return nvmet_passthru_check_len(req, len);
+	default:
+		return NVME_SC_SUCCESS;
+	}
+}
+
+static u16 nvmet_passthru_check_admin(struct nvmet_req *req)
+{
+	struct nvme_command *cmd = req->cmd;
+	u64 len;
+
+	switch (cmd->common.opcode) {
+	case nvme_admin_identify:
+		return nvmet_passthru_check_len(req, NVME_IDENTIFY_DATA_SIZE);
+	case nvme_admin_get_log_page:
+		len = le16_to_cpu(cmd->get_log_page.numdu);
+		len <<= 16;
+		len += le16_to_cpu(cmd->get_log_page.numdl);
+		return nvmet_passthru_check_len(req, (len + 1) << 2);
+	default:
+		return NVME_SC_SUCCESS;
+	}
+}
+
 static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 {
 	struct nvmet_passthru *passthru = req->passthru;
@@ -352,6 +431,14 @@ static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 		status = NVME_SC_INTERNAL;
 		goto out_put_ns;
 	}
+
+	if (ns)
+		status = nvmet_passthru_check_io(req, ns);
+	else
+		status = nvmet_passthru_check_admin(req);
+	if (unlikely(status))
+		goto out_put_req;
+
 	nvme_init_request(rq, req->cmd);
 	cmd = nvme_req(rq)->cmd;
 	cmd->common.metadata = 0;
