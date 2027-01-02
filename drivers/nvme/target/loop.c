@@ -659,6 +659,15 @@ static int nvme_loop_add_port(struct nvmet_port *port)
 
 static void nvme_loop_remove_port(struct nvmet_port *port)
 {
+	/*
+	 * Discovery controllers reached through this port live on
+	 * nvmet_disc_subsys, which nvmet_port_subsys_drop_link() never
+	 * deletes.  They keep a raw ctrl->port pointer, so they must be
+	 * gone before the configfs release frees the port.  The flush of
+	 * nvme_delete_wq below waits for the queued deletions to finish.
+	 */
+	nvmet_port_del_ctrls(port, nvmet_disc_subsys);
+
 	mutex_lock(&nvme_loop_ports_mutex);
 	list_del_init(&port->entry);
 	mutex_unlock(&nvme_loop_ports_mutex);
