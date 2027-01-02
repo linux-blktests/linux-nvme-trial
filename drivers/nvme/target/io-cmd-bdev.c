@@ -415,6 +415,11 @@ static void nvmet_bdev_execute_discard(struct nvmet_req *req)
 
 static void nvmet_bdev_execute_dsm(struct nvmet_req *req)
 {
+	if (unlikely(le32_to_cpu(req->cmd->dsm.nr) >= NVME_DSM_MAX_RANGES)) {
+		req->error_loc = offsetof(struct nvme_dsm_cmd, nr);
+		nvmet_req_complete(req, NVME_SC_INVALID_FIELD | NVME_STATUS_DNR);
+		return;
+	}
 	if (!nvmet_check_data_len_lte(req, nvmet_dsm_len(req)))
 		return;
 
