@@ -364,8 +364,10 @@ static u16 nvmet_passthru_check_io(struct nvmet_req *req, struct nvme_ns *ns)
 	case nvme_cmd_write:
 	case nvme_cmd_compare:
 	case nvme_cmd_zone_append:
-		if (!ns->head->lba_shift)
+		if (!ns->head->lba_shift) {
+			req->p.use_sgl = true;
 			return NVME_SC_SUCCESS;
+		}
 		return nvmet_passthru_check_rw(req, ns);
 	case nvme_cmd_dsm:
 		len = ((u64)le32_to_cpu(cmd->dsm.nr) + 1) *
@@ -380,6 +382,7 @@ static u16 nvmet_passthru_check_io(struct nvmet_req *req, struct nvme_ns *ns)
 		len = ((u64)le32_to_cpu(cmd->imr.numd) + 1) << 2;
 		return nvmet_passthru_check_len(req, len);
 	default:
+		req->p.use_sgl = true;
 		return NVME_SC_SUCCESS;
 	}
 }
@@ -449,6 +452,8 @@ static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 	cmd->common.metadata = 0;
 	cmd->common.dptr.prp1 = 0;
 	cmd->common.dptr.prp2 = 0;
+	if (req->p.use_sgl)
+		nvme_req(rq)->flags |= NVME_REQ_USERCMD;
 
 	if (timeout)
 		rq->timeout = timeout;
@@ -534,6 +539,7 @@ static u16 nvmet_setup_passthru_command(struct nvmet_req *req, bool use_wq)
 		return NVME_SC_INTERNAL | NVME_STATUS_DNR;
 
 	req->p.use_workqueue = use_wq;
+	req->p.use_sgl = false;
 	req->execute = nvmet_passthru_execute_cmd;
 	return NVME_SC_SUCCESS;
 }
