@@ -8,6 +8,7 @@
 #include <linux/vmalloc.h>
 #include <trace/events/block.h>
 #include "nvme.h"
+#include "trace.h"
 
 bool multipath = true;
 static bool multipath_always_on;
@@ -150,6 +151,8 @@ void nvme_failover_req(struct request *req)
 	u16 status = nvme_req(req)->status & NVME_SCT_SC_MASK;
 	unsigned long flags;
 	struct bio *bio;
+
+	trace_nvme_failover(req);
 
 	nvme_mpath_clear_current_path(ns);
 	atomic_long_inc(&ns->failover);
@@ -595,6 +598,7 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		submit_bio_noacct(bio);
 	} else if (nvme_available_path(head)) {
 		dev_warn_ratelimited(dev, "no usable path - requeuing I/O\n");
+		trace_nvme_no_path(bio, NVME_NO_PATH_REQUEUE);
 
 		spin_lock_irq(&head->requeue_lock);
 		bio_list_add(&head->requeue_list, bio);
@@ -602,6 +606,7 @@ static void nvme_ns_head_submit_bio(struct bio *bio)
 		atomic_long_inc(&head->io_requeue_no_usable_path_count);
 	} else {
 		dev_warn_ratelimited(dev, "no available path - failing I/O\n");
+		trace_nvme_no_path(bio, NVME_NO_PATH_FAIL);
 
 		bio_io_error(bio);
 		atomic_long_inc(&head->io_fail_no_available_path_count);
@@ -924,12 +929,29 @@ static int nvme_parse_ana_log(struct nvme_ctrl *ctrl, void *data,
 	return 0;
 }
 
-static void nvme_update_ns_ana_state(struct nvme_ana_group_desc *desc,
+/*
+ * Must be called with ctrl->ana_lock held, so that the state and the pending
+ * flag are changed together and not interleaved with the ANA log update.
+ */
+static void nvme_set_ns_ana_state(struct nvme_ana_group_desc *desc,
 		struct nvme_ns *ns)
+		__must_hold(&ns->ctrl->ana_lock)
 {
-	ns->ana_grpid = le32_to_cpu(desc->grpid);
-	ns->ana_state = desc->state;
+	enum nvme_ana_state old_state = ns->ana_state;
+	enum nvme_ana_state new_state = desc->state;
+	u32 grpid = le32_to_cpu(desc->grpid);
+
+	lockdep_assert_held(&ns->ctrl->ana_lock);
+
+	ns->ana_grpid = grpid;
+	ns->ana_state = new_state;
+	if (old_state && old_state != new_state)
+		trace_nvme_ana_state(ns, grpid, old_state, new_state);
 	clear_bit(NVME_NS_ANA_PENDING, &ns->flags);
+}
+
+static void nvme_finish_ns_ana_state(struct nvme_ns *ns)
+{
 	/*
 	 * nvme_mpath_set_live() will trigger I/O to the multipath path device
 	 * and in turn to this path device.  However we cannot accept this I/O
@@ -967,11 +989,14 @@ static void nvme_update_ns_ana_state(struct nvme_ana_group_desc *desc,
 
 static int nvme_update_ana_state(struct nvme_ctrl *ctrl,
 		struct nvme_ana_group_desc *desc, void *data)
+		__must_hold(&ctrl->ana_lock)
 {
 	u32 nr_nsids = le32_to_cpu(desc->nnsids), n = 0;
 	unsigned *nr_change_groups = data;
 	struct nvme_ns *ns;
 	int srcu_idx;
+
+	lockdep_assert_held(&ctrl->ana_lock);
 
 	dev_dbg(ctrl->device, "ANA group %d: %s.\n",
 			le32_to_cpu(desc->grpid),
@@ -991,8 +1016,10 @@ again:
 		nsid = le32_to_cpu(desc->nsids[n]);
 		if (ns->head->ns_id < nsid)
 			continue;
-		if (ns->head->ns_id == nsid)
-			nvme_update_ns_ana_state(desc, ns);
+		if (ns->head->ns_id == nsid) {
+			nvme_set_ns_ana_state(desc, ns);
+			nvme_finish_ns_ana_state(ns);
+		}
 		if (++n == nr_nsids)
 			break;
 		if (ns->head->ns_id > nsid)
@@ -1514,10 +1541,12 @@ void nvme_mpath_add_disk(struct nvme_ns *ns, __le32 anagrpid)
 		mutex_lock(&ns->ctrl->ana_lock);
 		ns->ana_grpid = le32_to_cpu(anagrpid);
 		nvme_parse_ana_log(ns->ctrl, &desc, nvme_lookup_ana_group_desc);
+		/* found the group desc: update */
+		if (desc.state)
+			nvme_set_ns_ana_state(&desc, ns);
 		mutex_unlock(&ns->ctrl->ana_lock);
 		if (desc.state) {
-			/* found the group desc: update */
-			nvme_update_ns_ana_state(&desc, ns);
+			nvme_finish_ns_ana_state(ns);
 		} else {
 			/* group desc not found: trigger a re-read */
 			set_bit(NVME_NS_ANA_PENDING, &ns->flags);

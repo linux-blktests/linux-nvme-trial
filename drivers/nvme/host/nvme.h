@@ -276,6 +276,7 @@ struct nvme_request {
 	u8			retries;
 	u8			flags;
 	u16			status;
+	bool			cmd_setup;
 #ifdef CONFIG_NVME_MULTIPATH
 	unsigned long		start_time;
 #endif
@@ -292,6 +293,11 @@ enum {
 	NVME_REQ_USERCMD		= (1 << 1),
 	NVME_MPATH_IO_STATS		= (1 << 2),
 	NVME_MPATH_CNT_ACTIVE		= (1 << 3),
+};
+
+enum nvme_no_path_action {
+	NVME_NO_PATH_REQUEUE,
+	NVME_NO_PATH_FAIL,
 };
 
 static inline struct nvme_request *nvme_req(struct request *req)
