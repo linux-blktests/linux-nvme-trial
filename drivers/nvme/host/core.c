@@ -770,6 +770,15 @@ void nvme_init_request(struct request *req, struct nvme_command *cmd)
 }
 EXPORT_SYMBOL_GPL(nvme_init_request);
 
+static bool nvme_is_auth_request(struct request *rq)
+{
+	struct nvme_command *cmd = nvme_req(rq)->cmd;
+
+	return blk_rq_is_passthrough(rq) && nvme_is_fabrics(cmd) &&
+		(cmd->fabrics.fctype == nvme_fabrics_type_auth_send ||
+		 cmd->fabrics.fctype == nvme_fabrics_type_auth_receive);
+}
+
 /*
  * For something we're not in a state to send to the device the default action
  * is to busy it and retry it after the controller state is recovered.  However,
@@ -788,7 +797,8 @@ blk_status_t nvme_fail_nonready_command(struct nvme_ctrl *ctrl,
 	    state != NVME_CTRL_DELETING &&
 	    state != NVME_CTRL_DEAD &&
 	    !test_bit(NVME_CTRL_FAILFAST_EXPIRED, &ctrl->flags) &&
-	    !blk_noretry_request(rq) && !(rq->cmd_flags & REQ_NVME_MPATH))
+	    !blk_noretry_request(rq) && !(rq->cmd_flags & REQ_NVME_MPATH) &&
+	    !nvme_is_auth_request(rq))
 		return BLK_STS_RESOURCE;
 
 	if (!(rq->rq_flags & RQF_DONTPREP))
