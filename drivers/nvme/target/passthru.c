@@ -346,6 +346,11 @@ static u16 nvmet_passthru_check_rw(struct nvmet_req *req, struct nvme_ns *ns)
 	if (head->features & NVME_NS_EXT_LBAS)
 		return nvmet_passthru_check_len(req, len + nlb * head->ms);
 
+	if (head->features & NVME_NS_METADATA_SUPPORTED) {
+		req->error_loc = offsetof(struct nvme_rw_command, control);
+		return NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+	}
+
 	return nvmet_passthru_check_len(req, len);
 }
 
