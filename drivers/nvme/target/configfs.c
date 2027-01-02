@@ -1900,10 +1900,13 @@ static struct config_group *nvmet_subsys_make(struct config_group *group,
 		return ERR_PTR(-EINVAL);
 	}
 
+	down_read(&nvmet_config_sem);
 	if (sysfs_streq(name, nvmet_disc_subsys->subsysnqn)) {
+		up_read(&nvmet_config_sem);
 		pr_err("can't create subsystem using unique discovery NQN\n");
 		return ERR_PTR(-EINVAL);
 	}
+	up_read(&nvmet_config_sem);
 
 	subsys = nvmet_subsys_alloc(name, NVME_NQN_NVME);
 	if (IS_ERR(subsys))
@@ -2460,11 +2463,18 @@ static const struct config_item_type nvmet_hosts_type = {
 };
 
 static struct config_group nvmet_hosts_group;
+static struct configfs_subsystem nvmet_configfs_subsystem;
 
 static ssize_t nvmet_root_discovery_nqn_show(struct config_item *item,
 					     char *page)
 {
-	return snprintf(page, PAGE_SIZE, "%s\n", nvmet_disc_subsys->subsysnqn);
+	ssize_t ret;
+
+	down_read(&nvmet_config_sem);
+	ret = snprintf(page, PAGE_SIZE, "%s\n", nvmet_disc_subsys->subsysnqn);
+	up_read(&nvmet_config_sem);
+
+	return ret;
 }
 
 static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
@@ -2482,6 +2492,7 @@ static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
 	if (!new_nqn)
 		return -ENOMEM;
 
+	mutex_lock(&nvmet_configfs_subsystem.su_mutex);
 	down_write(&nvmet_config_sem);
 	list_for_each(entry, &nvmet_subsystems_group.cg_children) {
 		struct config_item *item =
@@ -2490,13 +2501,17 @@ static ssize_t nvmet_root_discovery_nqn_store(struct config_item *item,
 		if (!strncmp(config_item_name(item), page, len)) {
 			pr_err("duplicate NQN %s\n", config_item_name(item));
 			up_write(&nvmet_config_sem);
+			mutex_unlock(&nvmet_configfs_subsystem.su_mutex);
 			kfree(new_nqn);
 			return -EINVAL;
 		}
 	}
+	mutex_lock(&nvmet_disc_subsys->lock);
 	old_nqn = nvmet_disc_subsys->subsysnqn;
 	nvmet_disc_subsys->subsysnqn = new_nqn;
+	mutex_unlock(&nvmet_disc_subsys->lock);
 	up_write(&nvmet_config_sem);
+	mutex_unlock(&nvmet_configfs_subsystem.su_mutex);
 
 	kfree(old_nqn);
 	return len;

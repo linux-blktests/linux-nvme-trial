@@ -2096,10 +2096,12 @@ static int nvmet_pci_epf_create_ctrl(struct nvmet_pci_epf *nvme_epf,
 	if (ret)
 		goto out_free_queues;
 
+	mutex_lock(&ctrl->tctrl->subsys->lock);
 	dev_info(ctrl->dev,
 		 "New PCI ctrl \"%s\", %u I/O queues, mdts %u B\n",
 		 ctrl->tctrl->subsys->subsysnqn, ctrl->nr_queues - 1,
 		 ctrl->mdts);
+	mutex_unlock(&ctrl->tctrl->subsys->lock);
 
 	/* Initialize BAR 0 using the target controller CAP. */
 	nvmet_pci_epf_init_bar(ctrl);
@@ -2141,8 +2143,10 @@ static void nvmet_pci_epf_destroy_ctrl(struct nvmet_pci_epf_ctrl *ctrl)
 	if (!ctrl->tctrl)
 		return;
 
+	mutex_lock(&ctrl->tctrl->subsys->lock);
 	dev_info(ctrl->dev, "Destroying PCI ctrl \"%s\"\n",
 		 ctrl->tctrl->subsys->subsysnqn);
+	mutex_unlock(&ctrl->tctrl->subsys->lock);
 
 	nvmet_pci_epf_stop_ctrl(ctrl);
 
