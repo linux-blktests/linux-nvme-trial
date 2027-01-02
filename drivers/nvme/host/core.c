@@ -654,6 +654,9 @@ bool nvme_change_ctrl_state(struct nvme_ctrl *ctrl,
 	if (changed) {
 		WRITE_ONCE(ctrl->state, new_state);
 		wake_up_all(&ctrl->state_wq);
+		if (new_state == NVME_CTRL_CONNECTING &&
+		    old_state == NVME_CTRL_RESETTING)
+			nvme_start_failfast_work(ctrl);
 	}
 
 	spin_unlock_irqrestore(&ctrl->lock, flags);
@@ -664,9 +667,6 @@ bool nvme_change_ctrl_state(struct nvme_ctrl *ctrl,
 		if (old_state == NVME_CTRL_CONNECTING)
 			nvme_stop_failfast_work(ctrl);
 		nvme_kick_requeue_lists(ctrl);
-	} else if (new_state == NVME_CTRL_CONNECTING &&
-		old_state == NVME_CTRL_RESETTING) {
-		nvme_start_failfast_work(ctrl);
 	}
 	return changed;
 }
