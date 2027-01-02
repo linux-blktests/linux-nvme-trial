@@ -462,6 +462,7 @@ struct nvme_ctrl {
 	u16 cctemp;
 	u32 oaes;
 	u32 aen_result;
+	u32 aen_dw1;
 	u32 ctratt;
 	unsigned int shutdown_timeout;
 	unsigned int kato;
