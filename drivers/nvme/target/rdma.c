@@ -1386,9 +1386,18 @@ static void nvmet_rdma_destroy_queue_ib(struct nvmet_rdma_queue *queue)
 	 */
 	sbitmap_for_each_set(&queue->rsp_tags, nvmet_rdma_reclaim_rsp, queue);
 
-	if (queue->cm_id)
+	/*
+	 * The QP was created through the cm_id and its asynchronous event
+	 * handler (nvmet_rdma_qp_event) dereferences queue->cm_id. Destroy
+	 * the QP first, as the error path of nvmet_rdma_alloc_queue() already
+	 * does, so that no event can arrive for a cm_id that is gone.
+	 */
+	if (queue->cm_id) {
+		rdma_destroy_qp(queue->cm_id);
 		rdma_destroy_id(queue->cm_id);
-	ib_destroy_qp(queue->qp);
+	} else {
+		ib_destroy_qp(queue->qp);
+	}
 	ib_cq_pool_put(queue->cq, queue->recv_queue_size + 2 *
 		       queue->send_queue_size + 1);
 }
