@@ -405,6 +405,18 @@ static u16 nvmet_passthru_check_admin(struct nvmet_req *req)
 	}
 }
 
+static bool nvmet_passthru_need_zero(struct nvmet_req *req, struct nvme_ns *ns)
+{
+	if (!req->sg_cnt || nvme_is_write(req->cmd))
+		return false;
+
+	if (ns && req->cmd->common.opcode == nvme_cmd_read &&
+	    ns->head->lba_shift)
+		return ns->head->features & NVME_NS_EXT_LBAS;
+
+	return true;
+}
+
 static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 {
 	struct nvmet_passthru *passthru = req->passthru;
@@ -446,6 +458,12 @@ static void nvmet_passthru_execute_cmd(struct nvmet_req *req)
 		status = nvmet_passthru_check_admin(req);
 	if (unlikely(status))
 		goto out_put_req;
+
+	if (nvmet_passthru_need_zero(req, ns)) {
+		status = nvmet_zero_sgl(req, 0, req->transfer_len);
+		if (unlikely(status))
+			goto out_put_req;
+	}
 
 	nvme_init_request(rq, req->cmd);
 	cmd = nvme_req(rq)->cmd;
