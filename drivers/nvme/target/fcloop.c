@@ -697,7 +697,19 @@ fcloop_fcp_recv_work(struct work_struct *work)
 	ret = nvmet_fc_rcv_fcp_req(tfcp_req->tport->targetport,
 				   &tfcp_req->tgt_fcp_req,
 				   fcpreq->cmdaddr, fcpreq->cmdlen);
-	if (ret)
+	if (!ret)
+		return;
+
+	/* If the host aborted the request, the abort handler completes it. */
+	spin_lock_irqsave(&tfcp_req->reqlock, flags);
+	aborted = tfcp_req->inistate == INI_IO_ABORTED;
+	if (!aborted)
+		tfcp_req->inistate = INI_IO_COMPLETED;
+	spin_unlock_irqrestore(&tfcp_req->reqlock, flags);
+
+	if (aborted)
+		fcloop_tfcp_req_put(tfcp_req);
+	else
 		fcloop_call_host_done(fcpreq, tfcp_req, ret);
 }
 
