@@ -1849,21 +1849,28 @@ nvme_fc_abort_aen_ops(struct nvme_fc_ctrl *ctrl)
 		__nvme_fc_abort_op(ctrl, aen_op);
 }
 
-static inline void
+/*
+ * Returns true if the op was aborted by the association teardown.
+ */
+static bool
 __nvme_fc_fcpop_chk_teardowns(struct nvme_fc_ctrl *ctrl,
 		struct nvme_fc_fcp_op *op, int opstate)
 {
 	unsigned long flags;
+	bool teardown = false;
 
 	if (opstate == FCPOP_STATE_ABORTED) {
 		spin_lock_irqsave(&ctrl->lock, flags);
 		if (test_bit(FCCTRL_TERMIO, &ctrl->flags) &&
 		    op->flags & FCOP_FLAGS_TERMIO) {
+			teardown = true;
 			if (!--ctrl->iocnt)
 				wake_up(&ctrl->ioabort_wait);
 		}
 		spin_unlock_irqrestore(&ctrl->lock, flags);
 	}
+
+	return teardown;
 }
 
 static void
@@ -1873,6 +1880,24 @@ nvme_fc_ctrl_ioerr_work(struct work_struct *work)
 			container_of(work, struct nvme_fc_ctrl, ioerr_work);
 
 	nvme_fc_error_recovery(ctrl, "transport detected io error");
+}
+
+/*
+ * Start error recovery after an op failed. The op must still hold its
+ * controller reference. ctrl->ctrl.lock keeps the controller from moving to
+ * DELETING before the work is queued, so the delete path can cancel it.
+ */
+static void
+nvme_fc_queue_ioerr_work(struct nvme_fc_ctrl *ctrl)
+{
+	enum nvme_ctrl_state state;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctrl->ctrl.lock, flags);
+	state = nvme_ctrl_state(&ctrl->ctrl);
+	if (state == NVME_CTRL_LIVE || state == NVME_CTRL_CONNECTING)
+		queue_work(nvme_reset_wq, &ctrl->ioerr_work);
+	spin_unlock_irqrestore(&ctrl->ctrl.lock, flags);
 }
 
 /*
@@ -2038,21 +2063,23 @@ nvme_fc_fcpio_done(struct nvmefc_fcp_req *req)
 done:
 	if (op->flags & FCOP_FLAGS_AEN) {
 		nvme_complete_async_event(&queue->ctrl->ctrl, status, &result);
-		__nvme_fc_fcpop_chk_teardowns(ctrl, op, opstate);
+		if (__nvme_fc_fcpop_chk_teardowns(ctrl, op, opstate))
+			terminate_assoc = false;
 		atomic_set(&op->state, FCPOP_STATE_IDLE);
 		op->flags = FCOP_FLAGS_AEN;	/* clear other flags */
+		if (terminate_assoc)
+			nvme_fc_queue_ioerr_work(ctrl);
 		nvme_fc_ctrl_put(ctrl);
-		goto check_error;
+		return;
 	}
 
-	__nvme_fc_fcpop_chk_teardowns(ctrl, op, opstate);
+	if (__nvme_fc_fcpop_chk_teardowns(ctrl, op, opstate))
+		terminate_assoc = false;
+	/* ctrl may be freed once the request has completed */
+	if (terminate_assoc)
+		nvme_fc_queue_ioerr_work(ctrl);
 	if (!nvme_try_complete_req(rq, status, result))
 		nvme_fc_complete_rq(rq);
-
-check_error:
-	if (terminate_assoc &&
-	    nvme_ctrl_state(&ctrl->ctrl) != NVME_CTRL_RESETTING)
-		queue_work(nvme_reset_wq, &ctrl->ioerr_work);
 }
 
 static int
