@@ -30,6 +30,43 @@ void nvmet_file_ns_disable(struct nvmet_ns *ns)
 	}
 }
 
+/*
+ * Stacking file systems such as overlayfs leave i_blkbits of their own inode
+ * at zero.  Look through them at the inode hosting the data, and if that does
+ * not report a usable block size either, fall back to the direct I/O
+ * alignment of the backing file like loop does.
+ */
+static u8 nvmet_file_blksize_shift(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct block_device *sb_bdev;
+	unsigned int size = SECTOR_SIZE;
+	struct kstat st;
+
+	if (inode->i_blkbits < SECTOR_SHIFT) {
+		struct inode *real_inode = d_real_data_inode(file->f_path.dentry);
+
+		if (!IS_ERR(real_inode))
+			inode = real_inode;
+	}
+
+	/*
+	 * i_blkbits can be greater than the universally accepted upper bound,
+	 * so make sure we export a sane namespace lba_shift.
+	 */
+	if (inode->i_blkbits >= SECTOR_SHIFT)
+		return min_t(u8, inode->i_blkbits, 12);
+
+	sb_bdev = inode->i_sb->s_bdev;
+	if (!vfs_getattr(&file->f_path, &st, STATX_DIOALIGN, 0) &&
+	    (st.result_mask & STATX_DIOALIGN) && st.dio_mem_align)
+		size = st.dio_offset_align;
+	else if (sb_bdev)
+		size = bdev_logical_block_size(sb_bdev);
+
+	return ilog2(clamp(size, SECTOR_SIZE, 4096U));
+}
+
 int nvmet_file_ns_enable(struct nvmet_ns *ns)
 {
 	int flags = O_RDWR | O_LARGEFILE;
@@ -53,12 +90,7 @@ int nvmet_file_ns_enable(struct nvmet_ns *ns)
 
 	nvmet_file_ns_revalidate(ns);
 
-	/*
-	 * i_blkbits can be greater than the universally accepted upper bound,
-	 * so make sure we export a sane namespace lba_shift.
-	 */
-	ns->blksize_shift = min_t(u8,
-			file_inode(ns->file)->i_blkbits, 12);
+	ns->blksize_shift = nvmet_file_blksize_shift(ns->file);
 
 	ns->bvec_pool = mempool_create(NVMET_MIN_MPOOL_OBJ, mempool_alloc_slab,
 			mempool_free_slab, nvmet_bvec_cache);
