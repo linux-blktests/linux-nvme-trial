@@ -2277,6 +2277,14 @@ static void nvme_set_chunk_sectors(struct nvme_ns *ns, struct nvme_id_ns *id,
 	lim->chunk_sectors = iob;
 }
 
+static void nvme_set_ns_dma_alignment(struct nvme_ns *ns,
+		struct queue_limits *lim)
+{
+	if (ns->ctrl->ops->get_dma_alignment)
+		lim->dma_alignment = max(lim->dma_alignment,
+				ns->ctrl->ops->get_dma_alignment(ns));
+}
+
 static int nvme_update_ns_info_generic(struct nvme_ns *ns,
 		struct nvme_ns_info *info)
 {
@@ -2286,6 +2294,7 @@ static int nvme_update_ns_info_generic(struct nvme_ns *ns,
 
 	lim = queue_limits_start_update(ns->disk->queue);
 	nvme_set_ctrl_limits(ns->ctrl, &lim, false);
+	nvme_set_ns_dma_alignment(ns, &lim);
 
 	memflags = blk_mq_freeze_queue(ns->disk->queue);
 	ret = queue_limits_commit_update(ns->disk->queue, &lim);
@@ -2496,6 +2505,7 @@ static int nvme_update_ns_info_block(struct nvme_ns *ns,
 	ns->head->lba_shift = id->lbaf[lbaf].ds;
 	ns->head->nuse = le64_to_cpu(id->nuse);
 	nvme_set_ctrl_limits(ns->ctrl, &lim, false);
+	nvme_set_ns_dma_alignment(ns, &lim);
 	nvme_configure_metadata(ns->ctrl, ns->head, id, nvm, info);
 	nvme_set_chunk_sectors(ns, id, &lim);
 	if (!nvme_update_disk_info(ns, id, nvm, &lim))
