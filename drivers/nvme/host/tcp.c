@@ -1505,6 +1505,21 @@ out:
 
 static int nvme_tcp_recv_tls_record(struct nvme_tcp_queue *queue);
 
+/*
+ * nvme_tcp_recv_skb() handles its own errors, so a queue that is still
+ * enabled failed inside read_sock() or while reading a TLS record.
+ */
+static void nvme_tcp_recv_failed(struct nvme_tcp_queue *queue, int consumed)
+{
+	if (likely(consumed >= 0 || consumed == -EAGAIN || !queue->rd_enabled))
+		return;
+
+	dev_err(queue->ctrl->ctrl.device, "queue %d: receive failed: %d\n",
+		nvme_tcp_queue_id(queue), consumed);
+	queue->rd_enabled = false;
+	nvme_tcp_error_recovery(&queue->ctrl->ctrl);
+}
+
 static int nvme_tcp_try_recv(struct nvme_tcp_queue *queue)
 {
 	struct socket *sock = queue->sock;
@@ -1538,21 +1553,39 @@ static int nvme_tcp_try_recv(struct nvme_tcp_queue *queue)
 			clear_bit(NVME_TCP_Q_TLS_RECORD, &queue->flags);
 		}
 	}
-	/*
-	 * nvme_tcp_recv_skb() handles its own errors, so a queue that is
-	 * still enabled failed inside read_sock() or while reading a TLS
-	 * record. Handle it before release_sock() processes the backlog.
-	 */
-	if (unlikely(consumed < 0 && consumed != -EAGAIN &&
-		     queue->rd_enabled)) {
-		dev_err(queue->ctrl->ctrl.device,
-			"queue %d: receive failed: %d\n",
-			nvme_tcp_queue_id(queue), consumed);
-		queue->rd_enabled = false;
-		nvme_tcp_error_recovery(&queue->ctrl->ctrl);
-	}
+	/* Handle a failure before release_sock() processes the backlog. */
+	nvme_tcp_recv_failed(queue, consumed);
 	release_sock(sk);
 	return consumed == -EAGAIN ? 0 : consumed;
+}
+
+/*
+ * Receive for ->poll, must not sleep. Called from iocb_bio_iopoll() inside an
+ * RCU read side section. Handle it like softirq.
+ */
+static int nvme_tcp_poll_recv(struct nvme_tcp_queue *queue)
+{
+	struct socket *sock = queue->sock;
+	struct sock *sk = sock->sk;
+	read_descriptor_t rd_desc;
+	int consumed, ret = 0;
+
+	rd_desc.arg.data = queue;
+	rd_desc.count = 1;
+	local_bh_disable();
+	bh_lock_sock(sk);
+	if (!sock_owned_by_user(sk)) {
+		queue->nr_cqe = 0;
+		consumed = sock->ops->read_sock(sk, &rd_desc,
+						nvme_tcp_recv_skb);
+		nvme_tcp_recv_failed(queue, consumed);
+		ret = queue->nr_cqe;
+		if (unlikely(consumed < 0 && consumed != -EAGAIN))
+			ret = consumed;
+	}
+	bh_unlock_sock(sk);
+	local_bh_enable();
+	return ret;
 }
 
 static void nvme_tcp_io_work(struct work_struct *w)
@@ -3459,14 +3492,19 @@ static int nvme_tcp_poll(struct blk_mq_hw_ctx *hctx, struct io_comp_batch *iob)
 	if (!test_bit(NVME_TCP_Q_LIVE, &queue->flags))
 		goto out_unlock;
 
+	/*
+	 * kTLS receive sleeps. io_work is queued from ->sk_data_ready() as
+	 * long as NVME_TCP_Q_POLLING is clear, leave a TLS queue to it.
+	 */
+	if (nvme_tcp_queue_tls(queue))
+		goto out_unlock;
+
 	sk = queue->sock->sk;
 	set_bit(NVME_TCP_Q_POLLING, &queue->flags);
 	if (sk_can_busy_loop(sk) && skb_queue_empty_lockless(&sk->sk_receive_queue))
 		sk_busy_loop(sk, true);
-	ret = nvme_tcp_try_recv(queue);
+	ret = nvme_tcp_poll_recv(queue);
 	clear_bit(NVME_TCP_Q_POLLING, &queue->flags);
-	if (ret >= 0)
-		ret = queue->nr_cqe;
 out_unlock:
 	mutex_unlock(&queue->queue_lock);
 	return ret;
