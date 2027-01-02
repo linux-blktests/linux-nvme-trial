@@ -685,7 +685,11 @@ fcloop_fcp_recv_work(struct work_struct *work)
 	spin_unlock_irqrestore(&tfcp_req->reqlock, flags);
 
 	if (unlikely(aborted)) {
-		/* the abort handler will call fcloop_call_host_done */
+		/*
+		 * The abort handler calls fcloop_call_host_done(), which only
+		 * drops the abort reference. Drop the original one here.
+		 */
+		fcloop_tfcp_req_put(tfcp_req);
 		return;
 	}
 
