@@ -590,9 +590,9 @@ static ssize_t nvme_ctrl_loss_tmo_show(struct device *dev,
 	if (ctrl->opts->max_reconnects == -1)
 		return sysfs_emit(buf, "off\n");
 	/*
-	 * The reconnect count is rounded up to a multiple of the reconnect
-	 * delay, so their product can exceed the range accepted by the
-	 * store side.
+	 * ctrl_loss_tmo is stored rounded up to a multiple of
+	 * reconnect_delay, and reconnect_delay may be raised afterwards,
+	 * so the reported product can exceed INT_MAX.
 	 */
 	ctrl_loss_tmo = min_t(s64, (s64)opts->max_reconnects *
 			      opts->reconnect_delay, INT_MAX);
@@ -612,9 +612,19 @@ static ssize_t nvme_ctrl_loss_tmo_store(struct device *dev,
 
 	if (ctrl_loss_tmo < 0)
 		opts->max_reconnects = -1;
-	else
-		opts->max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo,
-						opts->reconnect_delay);
+	else {
+		int max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo,
+						  opts->reconnect_delay);
+
+		/*
+		 * nvme_ctrl_loss_tmo_show() returns ctrl_loss_tmo as the
+		 * product of max_reconnects and reconnect_delay in an int.
+		 * Reject values that would cause this product to overflow.
+		 */
+		if (max_reconnects > INT_MAX / opts->reconnect_delay)
+			return -EINVAL;
+		opts->max_reconnects = max_reconnects;
+	}
 	return count;
 }
 static DEVICE_ATTR(ctrl_loss_tmo, S_IRUGO | S_IWUSR,

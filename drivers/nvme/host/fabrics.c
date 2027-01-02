@@ -1095,6 +1095,11 @@ static int nvmf_parse_options(struct nvmf_ctrl_options *opts,
 	} else {
 		opts->max_reconnects = DIV_ROUND_UP(ctrl_loss_tmo,
 						opts->reconnect_delay);
+		if (opts->max_reconnects > INT_MAX / opts->reconnect_delay) {
+			pr_err("Invalid ctrl_loss_tmo %d\n", ctrl_loss_tmo);
+			ret = -EINVAL;
+			goto out;
+		}
 		if (ctrl_loss_tmo < opts->fast_io_fail_tmo)
 			pr_warn("failfast tmo (%d) larger than controller loss tmo (%d)\n",
 				opts->fast_io_fail_tmo, ctrl_loss_tmo);
