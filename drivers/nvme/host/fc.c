@@ -1506,7 +1506,7 @@ nvme_fc_match_disconn_ls(struct nvme_fc_rport *rport,
 		/* overwrite good response with bogus failure */
 		oldls->lsrsp->rsplen = nvme_fc_format_rjt(oldls->rspbuf,
 						sizeof(*oldls->rspbuf),
-						rqst->w0.ls_cmd,
+						oldls->rqstbuf->w0.ls_cmd,
 						FCNVME_RJT_RC_UNAB,
 						FCNVME_RJT_EXP_NONE, 0);
 		nvme_fc_xmt_ls_rsp(oldls);
@@ -1535,6 +1535,16 @@ nvme_fc_ls_disconnect_assoc(struct nvmefc_ls_rcv_op *lsop)
 
 	ret = nvmefc_vldt_lsreq_discon_assoc(lsop->rqstdatalen, rqst);
 	if (!ret) {
+		/*
+		 * Format the accept before the request is matched to a
+		 * controller, which can send the response and release the
+		 * request as soon as it has it.
+		 */
+		lsop->lsrsp->rsplen = sizeof(*acc);
+		nvme_fc_format_rsp_hdr(acc, FCNVME_LS_ACC,
+				       fcnvme_lsdesc_len(sizeof(*acc)),
+				       FCNVME_LS_DISCONNECT_ASSOC);
+
 		/* match an active association */
 		ctrl = nvme_fc_match_disconn_ls(rport, lsop);
 		if (!ctrl)
@@ -1553,15 +1563,6 @@ nvme_fc_ls_disconnect_assoc(struct nvmefc_ls_rcv_op *lsop)
 					FCNVME_RJT_EXP_NONE, 0);
 		return true;
 	}
-
-	/* format an ACCept response */
-
-	lsop->lsrsp->rsplen = sizeof(*acc);
-
-	nvme_fc_format_rsp_hdr(acc, FCNVME_LS_ACC,
-			fcnvme_lsdesc_len(
-				sizeof(struct fcnvme_ls_disconnect_assoc_acc)),
-			FCNVME_LS_DISCONNECT_ASSOC);
 
 	/*
 	 * the transmit of the response will occur after the exchanges
@@ -1588,13 +1589,6 @@ nvme_fc_handle_ls_rqst(struct nvmefc_ls_rcv_op *lsop)
 {
 	struct fcnvme_ls_rqst_w0 *w0 = &lsop->rqstbuf->w0;
 	bool ret = true;
-
-	lsop->lsrsp->nvme_fc_private = lsop;
-	lsop->lsrsp->rspbuf = lsop->rspbuf;
-	lsop->lsrsp->rspdma = lsop->rspdma;
-	lsop->lsrsp->done = nvme_fc_xmt_ls_rsp_done;
-	/* Be preventative. handlers will later set to valid length */
-	lsop->lsrsp->rsplen = 0;
 
 	/*
 	 * handlers:
@@ -1662,6 +1656,9 @@ restart:
 		goto restart;
 	}
 	spin_unlock_irqrestore(&rport->lock, flags);
+
+	/* pairs with the nvme_fc_rport_get() in nvme_fc_rcv_ls_req() */
+	nvme_fc_rport_put(rport);
 }
 
 static
@@ -1755,6 +1752,13 @@ nvme_fc_rcv_ls_req(struct nvme_fc_remote_port *portptr,
 	lsop->rport = rport;
 	lsop->lsrsp = lsrsp;
 
+	lsrsp->nvme_fc_private = lsop;
+	lsrsp->rspbuf = lsop->rspbuf;
+	lsrsp->rspdma = lsop->rspdma;
+	lsrsp->done = nvme_fc_xmt_ls_rsp_done;
+	/* Be preventative. handlers will later set to valid length */
+	lsrsp->rsplen = 0;
+
 	memcpy(lsop->rqstbuf, lsreqbuf, lsreqbuf_len);
 	lsop->rqstdatalen = lsreqbuf_len;
 
@@ -1764,10 +1768,17 @@ nvme_fc_rcv_ls_req(struct nvme_fc_remote_port *portptr,
 		ret = -ENOTCONN;
 		goto out_unmap;
 	}
+	/*
+	 * The work item needs a reference of its own: it uses the remote
+	 * port after it has released the last LS request, and it can
+	 * release this one as soon as rport->lock is dropped.
+	 */
+	nvme_fc_rport_get(rport);
 	list_add_tail(&lsop->lsrcv_list, &rport->ls_rcv_list);
 	spin_unlock_irqrestore(&rport->lock, flags);
 
-	schedule_work(&rport->lsrcv_work);
+	if (!schedule_work(&rport->lsrcv_work))
+		nvme_fc_rport_put(rport);
 
 	return 0;
 
